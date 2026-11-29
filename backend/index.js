@@ -1,11 +1,9 @@
+require('dotenv').config();
 const https = require('https');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { WebSocketServer } = require('ws');
 const app = require('./server');
-const chatDb = require('./lib/chatDb');
-const { setBroadcaster } = require('./lib/websocket');
 
 const PORT = parseInt(process.env.PORT, 10) || 3001;
 const HTTPS_PORT = parseInt(process.env.HTTPS_PORT, 10) || 3443;
@@ -15,72 +13,6 @@ const NODE_ENV = process.env.NODE_ENV || 'development';
 
 let server;
 let httpsServer;
-let wss;
-
-function setupWebSocket(httpServer) {
-  // Create WebSocket server without attaching to HTTP server initially
-  wss = new WebSocketServer({ noServer: true });
-
-  // Handle upgrade manually to bypass Express middleware
-  httpServer.on('upgrade', (request, socket, head) => {
-    if (request.url === '/ws') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
-    } else {
-      socket.destroy();
-    }
-  });
-
-  wss.on('connection', async (socket) => {
-    console.log('WebSocket client connected');
-    socket.send(JSON.stringify({ type: 'connection', message: 'Connected to trade generator updates' }));
-
-    try {
-      const messages = await chatDb.getChatMessages({ limit: 50 });
-      socket.send(JSON.stringify({ type: 'chat.history', messages }));
-    } catch (err) {
-      console.error('Failed to load chat history', err);
-    }
-
-    socket.on('message', async (raw) => {
-      try {
-        const data = JSON.parse(raw);
-        if (data.type === 'chat.message' && data.payload) {
-          const { sender, text, room } = data.payload;
-          const message = await chatDb.addChatMessage({ sender, text, room });
-          const broadcastPayload = JSON.stringify({ type: 'chat.message', message });
-          wss.clients.forEach((client) => {
-            if (client.readyState === client.OPEN) {
-              client.send(broadcastPayload);
-            }
-          });
-        }
-      } catch (error) {
-        console.error('Invalid WebSocket payload', error);
-      }
-    });
-
-    socket.on('close', () => {
-      console.log('WebSocket client disconnected');
-    });
-
-    socket.on('error', (err) => {
-      console.error('WebSocket client error:', err);
-    });
-  });
-
-  setBroadcaster((data) => {
-    const message = JSON.stringify(data);
-    wss.clients.forEach((client) => {
-      if (client.readyState === client.OPEN) {
-        client.send(message);
-      }
-    });
-  });
-
-  console.log('WebSocket server initialized on /ws');
-}
 
 function createSelfSignedCerts() {
   const certsDir = path.join(__dirname, 'certs');
@@ -159,7 +91,6 @@ function startServers() {
     });
 
     server = httpsServer;
-    setupWebSocket(httpsServer);
   } else {
     server = app.listen(PORT, SERVER_HOST, () => {
       console.log(`Server running on http://${SERVER_HOST}:${PORT}`);
@@ -170,13 +101,15 @@ function startServers() {
         console.warn('Warning: HTTPS was requested but SSL certificates are not available');
       }
     });
-    setupWebSocket(server);
   }
 
   return server;
 }
 
-server = startServers();
+// Ensure roles + admin account exist before accepting traffic
+require('./lib/bootstrap').bootstrap().finally(() => {
+  server = startServers();
+});
 
 // Handle graceful shutdown
 process.on('SIGTERM', () => {

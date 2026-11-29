@@ -20,10 +20,10 @@ async function seed() {
   await prisma.user.deleteMany();
 
   // Create admin user with hashed password
-  const adminPassword = auth.hashPassword('AdminPass123!');
+  const adminPassword = auth.hashPassword(process.env.ADMIN_PASSWORD || 'Krimson!Admin2026');
   const user = await prisma.user.create({
     data: {
-      email: 'admin@example.com',
+      email: (process.env.ADMIN_EMAIL || 'admin@krimson.app').toLowerCase(),
       username: 'admin',
       password: adminPassword,
       emailVerified: true
@@ -93,14 +93,14 @@ async function seed() {
   const traderRole = await prisma.role.create({
     data: {
       name: 'trader',
-      description: 'Standard trader role with trade management and chat access.'
+      description: 'Standard trader role with trade management access.'
     }
   });
 
   const viewerRole = await prisma.role.create({
     data: {
       name: 'viewer',
-      description: 'Read-only access to view trades and chat.'
+      description: 'Read-only access to view trades.'
     }
   });
 
@@ -112,10 +112,6 @@ async function seed() {
     prisma.permission.create({ data: { name: 'trade:update', description: 'Update existing trades' } }),
     prisma.permission.create({ data: { name: 'trade:delete', description: 'Delete trades' } }),
     prisma.permission.create({ data: { name: 'trade:export', description: 'Export trade data' } }),
-    // Chat permissions
-    prisma.permission.create({ data: { name: 'chat:view', description: 'View chat messages' } }),
-    prisma.permission.create({ data: { name: 'chat:send', description: 'Send chat messages' } }),
-    prisma.permission.create({ data: { name: 'chat:moderate', description: 'Moderate chat (delete messages)' } }),
     // Admin permissions
     prisma.permission.create({ data: { name: 'admin:users', description: 'Manage users' } }),
     prisma.permission.create({ data: { name: 'admin:roles', description: 'Manage roles and permissions' } }),
@@ -131,25 +127,22 @@ async function seed() {
   // Admin gets all permissions
   const adminPermissions = permissions.map(p => ({ roleId: adminRole.id, permissionId: p.id }));
 
-  // Trader gets trade and chat permissions plus account management
+  // Trader gets trade permissions plus account management
   const traderPermissions = [
     permissions[0], // trade:view
     permissions[1], // trade:create
     permissions[2], // trade:update
     permissions[3], // trade:delete
     permissions[4], // trade:export
-    permissions[5], // chat:view
-    permissions[6], // chat:send
-    permissions[12], // account:manage
-    permissions[13], // account:2fa
-    permissions[14]  // account:password
+    permissions[9], // account:manage
+    permissions[10], // account:2fa
+    permissions[11]  // account:password
   ].map(p => ({ roleId: traderRole.id, permissionId: p.id }));
 
   // Viewer gets view-only permissions
   const viewerPermissions = [
     permissions[0], // trade:view
-    permissions[5], // chat:view
-    permissions[12] // account:manage
+    permissions[9] // account:manage
   ].map(p => ({ roleId: viewerRole.id, permissionId: p.id }));
 
   await prisma.rolePermission.createMany({
@@ -250,7 +243,7 @@ async function seed() {
   console.log('✅ Database seeded successfully!');
   console.log('');
   console.log('🔑 Test Accounts:');
-  console.log('  Admin:  admin@example.com / AdminPass123!');
+  console.log('  Admin:  admin@krimson.app / Krimson!Admin2026 (or ADMIN_EMAIL / ADMIN_PASSWORD)');
   console.log('  Trader: trader@example.com / TraderPass123!');
   console.log('  Viewer: viewer@example.com / ViewerPass123!');
 }

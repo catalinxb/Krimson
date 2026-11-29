@@ -1,214 +1,148 @@
-import { useEffect, useState } from "react";
-import { useNavigate } from "react-router";
-import { ArrowLeft, ShieldCheck, AlertTriangle, ListChecks } from "lucide-react";
-import {
-    Table,
-    TableBody,
-    TableCell,
-    TableHead,
-    TableHeader,
-    TableRow,
-} from "../components/ui/table";
+import { useEffect, useMemo, useState } from "react";
+import { ShieldCheck, AlertTriangle, ListChecks, RefreshCw, Users, Activity, Search, ShieldAlert } from "lucide-react";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { useTrades } from "../context/TradeContext";
+import { useAuth } from "../context/AuthContext";
+import { PageHeader, Panel, StatCard, EmptyState, Spinner } from "../components/kit";
+
+function statusBadge(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "success") return "badge-success";
+    if (s === "failure" || s === "failed" || s === "error" || s === "denied") return "badge-danger";
+    return "badge-neutral";
+}
 
 export function AdminLogsPage() {
-    const navigate = useNavigate();
-    const { currentUser, loadAuditOverview, serverNotice } = useTrades();
+    const { loadAuditOverview, serverNotice } = useTrades();
+    const { hasRole } = useAuth();
+    const isAdmin = hasRole("admin");
+
     const [loading, setLoading] = useState(true);
     const [overview, setOverview] = useState({ logs: [], observations: [] });
-    const [error, setError] = useState(null);
-
-    // DISABLED - allow all users to see logs
-    const isAdmin = true; // currentUser?.roles?.some((role) => role.name === 'admin');
+    const [query, setQuery] = useState("");
+    const [reloadKey, setReloadKey] = useState(0);
 
     useEffect(() => {
-        const loadOverview = async () => {
-            if (!isAdmin) {
-                setLoading(false);
-                return;
-            }
-            setLoading(true);
-            setError(null);
-            try {
-                const data = await loadAuditOverview(200);
-                setOverview(data);
-            } catch (err) {
-                setError(err?.message || 'Unable to load audit overview');
-            } finally {
-                setLoading(false);
-            }
-        };
+        if (!isAdmin) { setLoading(false); return; }
+        let cancelled = false;
+        setLoading(true);
+        loadAuditOverview(200)
+            .then((data) => { if (!cancelled) setOverview(data || { logs: [], observations: [] }); })
+            .finally(() => { if (!cancelled) setLoading(false); });
+        return () => { cancelled = true; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isAdmin, reloadKey]);
 
-        loadOverview();
-    }, [isAdmin, loadAuditOverview]);
-
-    if (!currentUser) {
-        return (
-            <div className="min-h-screen p-6 bg-background text-foreground">
-                <div className="max-w-4xl mx-auto rounded-3xl border border-border bg-card/80 p-8 backdrop-blur-xl">
-                    <h1 className="text-3xl font-semibold mb-3">Admin Audit Logs</h1>
-                    <p className="text-sm text-foreground/70">You must be logged in as an administrator to view audit logs.</p>
-                    <button
-                        className="mt-6 inline-flex items-center gap-2 rounded-lg border border-border bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-                        onClick={() => navigate('/login')}
-                    >
-                        Go to login
-                    </button>
-                </div>
-            </div>
+    const filteredLogs = useMemo(() => {
+        const q = query.trim().toLowerCase();
+        if (!q) return overview.logs;
+        return overview.logs.filter((log) =>
+            [log.user?.email, log.action, log.status, log.resource, log.details].some((v) => String(v || "").toLowerCase().includes(q))
         );
-    }
+    }, [overview.logs, query]);
+
+    const failures = overview.logs.filter((l) => statusBadge(l.status) === "badge-danger").length;
 
     if (!isAdmin) {
         return (
-            <div className="min-h-screen p-6 bg-background text-foreground">
-                <div className="max-w-4xl mx-auto rounded-3xl border border-border bg-card/80 p-8 backdrop-blur-xl">
-                    <h1 className="text-3xl font-semibold mb-3">Access denied</h1>
-                    <p className="text-sm text-foreground/70">You do not have permission to view audit logs.</p>
-                </div>
+            <div className="panel">
+                <EmptyState icon={ShieldAlert} title="Access denied" description="You need the admin role to view audit logs." />
             </div>
         );
     }
 
     return (
-        <div className="min-h-screen bg-background text-foreground">
-            <div className="border-b border-border bg-background/80 backdrop-blur-xl">
-                <div className="max-w-7xl mx-auto px-4 py-6 sm:px-6">
-                    <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                        <div>
-                            <button
-                                onClick={() => navigate(-1)}
-                                className="inline-flex items-center gap-2 text-foreground/70 hover:text-foreground"
-                            >
-                                <ArrowLeft className="w-4 h-4" />
-                                Back
-                            </button>
-                            <h1 className="mt-4 text-3xl font-semibold tracking-tight">Admin Audit Overview</h1>
-                            <p className="mt-2 text-sm text-foreground/60">
-                                Review recent audit activity and suspicious user observations.
-                            </p>
-                        </div>
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                            <div className="rounded-2xl border border-border bg-card/70 p-4">
-                                <div className="text-sm text-foreground/50">Audit logs</div>
-                                <div className="mt-2 text-2xl font-semibold">{overview.logs.length}</div>
-                            </div>
-                            <div className="rounded-2xl border border-border bg-card/70 p-4">
-                                <div className="text-sm text-foreground/50">Suspicious users</div>
-                                <div className="mt-2 text-2xl font-semibold">{overview.observations.length}</div>
-                            </div>
-                            <div className="rounded-2xl border border-border bg-card/70 p-4">
-                                <div className="text-sm text-foreground/50">Status</div>
-                                <div className="mt-2 text-2xl font-semibold">{loading ? 'Loading' : 'Live'}</div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
+        <div>
+            <PageHeader
+                eyebrow={<><ShieldCheck className="h-3.5 w-3.5 text-primary" /> Administration</>}
+                title="Audit overview"
+                description="Review recent account activity and users flagged by the anomaly detector."
+                actions={
+                    <button onClick={() => setReloadKey((k) => k + 1)} className="btn btn-secondary" disabled={loading}>
+                        <RefreshCw className={loading ? "animate-spin" : ""} /> Refresh
+                    </button>
+                }
+            />
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
+                <StatCard accent label="Audit events" icon={ListChecks} value={overview.logs.length} hint="Most recent 200" />
+                <StatCard label="Failures" icon={AlertTriangle} tone={failures ? "danger" : "default"} value={failures} hint="Failed or denied actions" />
+                <StatCard label="Flagged users" icon={Users} tone={overview.observations.length ? "warning" : "default"} value={overview.observations.length} hint="Suspicious activity" />
+                <StatCard label="Status" icon={Activity} tone="success" value={loading ? "…" : "Live"} hint={serverNotice} />
             </div>
 
-            <div className="max-w-7xl mx-auto px-4 py-8 sm:px-6">
-                {error && (
-                    <div className="mb-6 rounded-2xl border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
-                        {error}
-                    </div>
-                )}
-
-                <div className="grid gap-6 lg:grid-cols-[1.2fr_1fr]">
-                    <section className="rounded-3xl border border-border bg-card/80 p-6 shadow-sm">
-                        <div className="mb-4 flex items-center gap-3">
-                            <ShieldCheck className="h-5 w-5 text-emerald-400" />
-                            <div>
-                                <h2 className="text-lg font-semibold">Suspicious Users</h2>
-                                <p className="text-sm text-foreground/60">Potential observation targets from user activity.</p>
-                            </div>
-                        </div>
-
-                        {loading ? (
-                            <div className="text-sm text-foreground/60">Loading observation data...</div>
-                        ) : overview.observations.length === 0 ? (
-                            <div className="rounded-2xl border border-border bg-background/80 p-4 text-sm text-foreground/70">
-                                No suspicious users detected in recent audit activity.
-                            </div>
-                        ) : (
-                            <div className="space-y-4">
-                                {overview.observations.map((item) => (
-                                    <div key={`${item.userId}-${item.lastActivity}`} className="rounded-2xl border border-border bg-background/80 p-4">
-                                        <div className="flex items-center justify-between gap-4">
-                                            <div>
-                                                <div className="text-sm text-foreground/60">User</div>
-                                                <div className="text-base font-medium">{item.email || item.userId}</div>
-                                                <div className="text-xs text-foreground/50">Last activity: {new Date(item.lastActivity).toLocaleString()}</div>
-                                            </div>
-                                            <div className="text-right">
-                                                <div className="text-sm text-foreground/50">Risk</div>
-                                                <div className="text-lg font-semibold text-destructive">{item.reasons.length}</div>
-                                            </div>
+            <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.8fr)]">
+                <Panel title="Suspicious users" description="Potential observation targets" icon={ShieldAlert}>
+                    {loading ? (
+                        <div className="flex justify-center py-8"><Spinner /></div>
+                    ) : overview.observations.length === 0 ? (
+                        <EmptyState icon={ShieldCheck} title="All clear" description="No suspicious users detected in recent activity." />
+                    ) : (
+                        <div className="space-y-3">
+                            {overview.observations.map((item) => (
+                                <div key={`${item.userId}-${item.lastActivity}`} className="rounded-xl border border-border bg-surface p-4">
+                                    <div className="flex items-start justify-between gap-4">
+                                        <div className="min-w-0">
+                                            <div className="text-sm font-semibold truncate">{item.email || `User #${item.userId}`}</div>
+                                            <div className="text-xs text-muted-foreground">Last seen {new Date(item.lastActivity).toLocaleString()}</div>
                                         </div>
-                                        <div className="mt-3 text-sm text-foreground/70 space-y-1">
-                                            {item.reasons.map((reason) => (
-                                                <div key={reason} className="flex items-center gap-2">
-                                                    <AlertTriangle className="h-4 w-4 text-amber-400" />
-                                                    <span>{reason}</span>
-                                                </div>
-                                            ))}
-                                        </div>
+                                        <span className="badge badge-danger">Risk {item.reasons.length}</span>
                                     </div>
-                                ))}
-                            </div>
-                        )}
-                    </section>
-
-                    <section className="rounded-3xl border border-border bg-card/80 p-6 shadow-sm">
-                        <div className="mb-4 flex items-center gap-3">
-                            <ListChecks className="h-5 w-5 text-sky-400" />
-                            <div>
-                                <h2 className="text-lg font-semibold">Latest Audit Logs</h2>
-                                <p className="text-sm text-foreground/60">Recent actions captured in the audit trail.</p>
-                            </div>
+                                    <ul className="mt-3 space-y-1.5">
+                                        {item.reasons.map((reason) => (
+                                            <li key={reason} className="flex items-start gap-2 text-xs text-muted-foreground">
+                                                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" /> {reason}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            ))}
                         </div>
+                    )}
+                </Panel>
 
-                        <div className="overflow-hidden rounded-3xl border border-border bg-background/90">
-                            <Table>
-                                <TableHeader>
-                                    <TableRow>
-                                        <TableHead>User</TableHead>
-                                        <TableHead>Action</TableHead>
-                                        <TableHead>Status</TableHead>
-                                        <TableHead className="hidden lg:table-cell">Resource</TableHead>
-                                        <TableHead className="text-right">Timestamp</TableHead>
-                                    </TableRow>
-                                </TableHeader>
-                                <TableBody>
-                                    {loading ? (
-                                        <TableRow>
-                                            <TableCell colSpan={5} className="text-center text-sm text-foreground/50 py-6">
-                                                Loading audit table...
-                                            </TableCell>
-                                        </TableRow>
-                                    ) : overview.logs.length === 0 ? (
-                                        <TableRow>
-                                            <TableCell colSpan={5} className="text-center text-sm text-foreground/50 py-6">
-                                                No audit logs found.
-                                            </TableCell>
-                                        </TableRow>
-                                    ) : (
-                                        overview.logs.map((log) => (
-                                            <TableRow key={log.id}>
-                                                <TableCell>{log.user?.email || 'Unknown'}</TableCell>
-                                                <TableCell>{log.action}</TableCell>
-                                                <TableCell>{log.status}</TableCell>
-                                                <TableCell className="hidden lg:table-cell">{log.resource}</TableCell>
-                                                <TableCell className="text-right">{new Date(log.createdAt).toLocaleString()}</TableCell>
-                                            </TableRow>
-                                        ))
-                                    )}
-                                </TableBody>
-                            </Table>
+                <section className="panel overflow-hidden">
+                    <div className="flex flex-col gap-3 border-b border-border px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                        <div>
+                            <h2 className="text-base font-semibold">Latest audit logs</h2>
+                            <p className="text-xs text-muted-foreground mt-0.5">{filteredLogs.length} event{filteredLogs.length === 1 ? "" : "s"}</p>
                         </div>
-                    </section>
-                </div>
-
-                <div className="mt-8 text-xs text-foreground/50">{serverNotice}</div>
+                        <div className="field !h-9 sm:max-w-[240px]">
+                            <Search />
+                            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter by user, action…" aria-label="Filter logs" />
+                        </div>
+                    </div>
+                    <div className="max-h-[640px] overflow-auto">
+                        <Table className="data-table">
+                            <TableHeader className="sticky top-0 z-10">
+                                <TableRow className="hover:bg-transparent">
+                                    <TableHead className="pl-5">User</TableHead>
+                                    <TableHead>Action</TableHead>
+                                    <TableHead>Status</TableHead>
+                                    <TableHead className="hidden lg:table-cell">Resource</TableHead>
+                                    <TableHead className="text-right pr-5">Time</TableHead>
+                                </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                                {loading ? (
+                                    <TableRow><TableCell colSpan={5} className="py-10 text-center"><Spinner /></TableCell></TableRow>
+                                ) : filteredLogs.length === 0 ? (
+                                    <TableRow><TableCell colSpan={5} className="py-10 text-center text-sm text-muted-foreground">No audit logs found.</TableCell></TableRow>
+                                ) : (
+                                    filteredLogs.map((log) => (
+                                        <TableRow key={log.id} className="border-border">
+                                            <TableCell className="pl-5 max-w-[200px] truncate text-sm">{log.user?.email || <span className="text-subtle-foreground">anonymous</span>}</TableCell>
+                                            <TableCell><code className="num text-xs">{log.action}</code></TableCell>
+                                            <TableCell><span className={`badge ${statusBadge(log.status)}`}>{log.status}</span></TableCell>
+                                            <TableCell className="hidden lg:table-cell text-xs text-muted-foreground">{log.resource}</TableCell>
+                                            <TableCell className="text-right pr-5 text-xs text-muted-foreground whitespace-nowrap">{new Date(log.createdAt).toLocaleString()}</TableCell>
+                                        </TableRow>
+                                    ))
+                                )}
+                            </TableBody>
+                        </Table>
+                    </div>
+                </section>
             </div>
         </div>
     );

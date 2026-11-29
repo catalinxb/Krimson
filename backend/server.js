@@ -1,4 +1,5 @@
-﻿const express = require('express');
+require('dotenv').config();
+const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const { graphqlHTTP } = require('express-graphql');
@@ -6,6 +7,7 @@ const { buildSchema } = require('graphql');
 const auth = require('./lib/enhancedAuth');
 const tradeRoutes = require('./routes/trades');
 const authRoutes = require('./routes/auth');
+const adminRoutes = require('./routes/admin');
 const { authRateLimit } = tradeRoutes;
 
 const app = express();
@@ -100,10 +102,10 @@ const corsOrigin = allowedOrigins === '*' ? true : (allowedOrigins ? allowedOrig
 app.use(cors({
   origin: corsOrigin,
   credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '40mb' }));
 app.use(rateLimit);
 
 // HTTPS enforcement middleware
@@ -123,6 +125,10 @@ const schema = buildSchema(`
     health: Health!
     trades(page: Int = 1, limit: Int = 10, status: String, direction: String, asset: String): TradePage
     trade(id: ID!): Trade
+    allTrades: [Trade!]!
+    myProfile: Profile!
+    playbook: [PlaybookSetup!]!
+    journal: [JournalEntry!]!
     stats: Stats
     notesByTrade(tradeId: ID!): [Note!]!
     me: User
@@ -137,7 +143,90 @@ const schema = buildSchema(`
     createNote(tradeId: ID!, content: String!): Note!
     updateNote(id: ID!, content: String!): Note!
     deleteNote(id: ID!): Boolean!
+    updateProfile(input: ProfileInput!): Profile!
+    importTrades(input: [TradeInput!]!): ImportResult!
+    loadDemoTrades: Int!
+    savePlaybookSetup(input: PlaybookInput!): PlaybookSetup!
+    deletePlaybookSetup(id: ID!): Boolean!
+    saveJournalEntry(input: JournalInput!): JournalEntry!
+    deleteJournalEntry(date: String!): Boolean!
     logout(allSessions: Boolean): Boolean!
+  }
+
+  type Profile {
+    displayName: String!
+    pipValue: Float!
+    theme: String!
+    startingBalance: Float
+    dailyLossLimit: Float
+    maxTradesPerDay: Int
+    monthlyTarget: Float
+    maxRiskPct: Float
+  }
+
+  input ProfileInput {
+    displayName: String
+    pipValue: Float
+    theme: String
+    startingBalance: Float
+    dailyLossLimit: Float
+    maxTradesPerDay: Int
+    monthlyTarget: Float
+    maxRiskPct: Float
+  }
+
+  type PlaybookSetup {
+    id: ID!
+    name: String!
+    description: String
+    rules: [String!]!
+    createdAt: String!
+    updatedAt: String!
+  }
+
+  input PlaybookInput {
+    id: ID
+    name: String!
+    description: String
+    rules: [String!]
+  }
+
+  type JournalEntry {
+    id: ID!
+    date: String!
+    premarket: String
+    review: String
+    mood: Int
+    updatedAt: String!
+  }
+
+  input JournalInput {
+    date: String!
+    premarket: String
+    review: String
+    mood: Int
+  }
+
+  type ImportError {
+    row: Int!
+    message: String!
+  }
+
+  type ImportResult {
+    imported: Int!
+    rejected: Int!
+    errors: [ImportError!]!
+  }
+
+  type TradeImage {
+    id: ID!
+    url: String!
+    timeframe: String!
+  }
+
+  input TradeImageInput {
+    url: String!
+    timeframe: String
   }
 
   type TradePage {
@@ -168,6 +257,21 @@ const schema = buildSchema(`
     duration: String!
     noteCount: Int!
     notes: [Note!]!
+    stopLoss: Float
+    takeProfit: Float
+    positionSize: Float
+    fees: Float
+    setup: String
+    session: String
+    emotion: String
+    confidence: Int
+    mistakes: [String!]!
+    rMultiple: Float
+    images: [TradeImage!]!
+    imageCount: Int!
+    actualPnl: Float
+    followedPlan: Boolean
+    rulesChecked: [String!]!
   }
 
   type Note {
@@ -237,6 +341,19 @@ const schema = buildSchema(`
     endDate: String!
     pips: Int
     review: String
+    stopLoss: Float
+    takeProfit: Float
+    positionSize: Float
+    fees: Float
+    setup: String
+    session: String
+    emotion: String
+    confidence: Int
+    mistakes: [String!]
+    images: [TradeImageInput!]
+    actualPnl: Float
+    followedPlan: Boolean
+    rulesChecked: [String!]
   }
 `);
 
@@ -268,6 +385,17 @@ async function buildGraphqlRoot(req) {
     health: () => ({ status: 'ok', timestamp: new Date().toISOString() }),
     trades: wrapResolver(({ page, limit, status, direction, asset }) => tradeRoutes.getTradesPage({ page, limit, status, direction, asset, authUser: authenticatedUser }), true, { trades: [], pagination: { page: 1, limit: 10, total: 0, pages: 0 } }),
     trade: wrapResolver(({ id }) => tradeRoutes.getTradeById(parseInt(id, 10), authenticatedUser), true),
+    allTrades: wrapResolver(() => tradeRoutes.getAllTradesForUser(authenticatedUser), true),
+    myProfile: wrapResolver(() => tradeRoutes.getOwnProfile(authenticatedUser), true),
+    updateProfile: wrapResolver(({ input }) => tradeRoutes.updateOwnProfile(authenticatedUser, input), true),
+    importTrades: wrapResolver(({ input }) => tradeRoutes.importTrades(input, authenticatedUser), true),
+    loadDemoTrades: wrapResolver(() => tradeRoutes.loadDemoTrades(authenticatedUser), true),
+    playbook: wrapResolver(() => tradeRoutes.listPlaybook(authenticatedUser), true),
+    savePlaybookSetup: wrapResolver(({ input }) => tradeRoutes.savePlaybookSetup(input, authenticatedUser), true),
+    deletePlaybookSetup: wrapResolver(({ id }) => tradeRoutes.deletePlaybookSetup(parseInt(id, 10), authenticatedUser), true),
+    journal: wrapResolver(() => tradeRoutes.listJournal(authenticatedUser), true),
+    saveJournalEntry: wrapResolver(({ input }) => tradeRoutes.saveJournalEntry(input, authenticatedUser), true),
+    deleteJournalEntry: wrapResolver(({ date }) => tradeRoutes.deleteJournalEntry(date, authenticatedUser), true),
     stats: wrapResolver(() => tradeRoutes.getFullStats(authenticatedUser), true, {
       totalTrades: 0, winners: 0, losers: 0, breakeven: 0,
       winRate: 0, totalPnL: 0, avgWin: 0, avgLoss: 0, profitFactor: 0, notesCount: 0
@@ -311,7 +439,8 @@ async function buildGraphqlRoot(req) {
   };
 }
 
-app.use('/graphql', graphqlHTTP((req) => ({ schema, rootValue: buildGraphqlRoot(req), graphiql: true })));
+// buildGraphqlRoot is async - the options function must await it, otherwise every resolver resolves to null
+app.use('/graphql', graphqlHTTP(async (req) => ({ schema, rootValue: await buildGraphqlRoot(req), graphiql: NODE_ENV !== 'production' })));
 
 // Development-only: rate limit management endpoints
 if (NODE_ENV === 'development') {
@@ -340,7 +469,10 @@ if (NODE_ENV === 'development') {
 
 // Routes
 console.log('Loading auth routes...');
+// Brute-force protection on credential endpoints (in addition to per-account lockout)
+app.use(['/api/auth/login', '/api/auth/register', '/api/auth/password/forgot', '/api/auth/password/reset', '/api/auth/email/resend'], authRateLimit);
 app.use('/api/auth', authRoutes);
+app.use('/api/admin', adminRoutes);
 console.log('Auth routes loaded at /api/auth');
 
 app.use('/api/trades', tradeRoutes.router);
@@ -349,17 +481,20 @@ console.log('Trade routes loaded at /api/trades');
 // Debug: List all registered routes
 if (process.env.NODE_ENV !== 'production') {
   console.log('Registered routes:');
-  app._router.stack.forEach((r) => {
-    if (r.route && r.route.path) {
-      console.log(`  ${Object.keys(r.route.methods)} ${r.route.path}`);
-    } else if (r.name === 'router') {
-      console.log(`  Router mounted at: ${r.regexp}`);
-    }
-  });
+  const router = app.router || app._router;
+  if (router?.stack) {
+    router.stack.forEach((r) => {
+      if (r.route && r.route.path) {
+        console.log(`  ${Object.keys(r.route.methods)} ${r.route.path}`);
+      } else if (r.name === 'router') {
+        console.log(`  Router mounted at: ${r.regexp}`);
+      }
+    });
+  }
 }
 
 // Error handling middleware
-app.use((err, req, res, next) => {
+app.use((err, req, res, _next) => { // 4 args = Express error handler
   console.error(err.stack);
   res.status(500).json({ error: 'Something went wrong!' });
 });

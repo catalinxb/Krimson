@@ -1,26 +1,37 @@
 import { defineConfig, devices } from '@playwright/test';
 
+// End-to-end tests run against their own API (isolated SQLite DB) and their own Vite server,
+// on ports that don't clash with `npm run dev` (5173) or the dev backend (3001).
+const API_PORT = 3101;
+const WEB_PORT = 5174;
+
 export default defineConfig({
   testDir: './e2e',
-  fullyParallel: true,
+  fullyParallel: false,
+  workers: 1,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 1 : undefined,
-  reporter: 'html',
+  reporter: process.env.CI ? 'github' : [['list'], ['html', { open: 'never' }]],
+  timeout: 60000,
   use: {
-    baseURL: 'http://127.0.0.1:5173',
+    baseURL: `http://127.0.0.1:${WEB_PORT}`,
     trace: 'on-first-retry',
   },
-  projects: [
+  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  webServer: [
     {
-      name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      command: 'node backend/scripts/e2e-server.js',
+      url: `http://127.0.0.1:${API_PORT}/api/trades/health`,
+      reuseExistingServer: false,
+      timeout: 120000,
+      env: { E2E_API_PORT: String(API_PORT) },
+    },
+    {
+      command: `npx vite --host 127.0.0.1 --port ${WEB_PORT} --strictPort`,
+      url: `http://127.0.0.1:${WEB_PORT}`,
+      reuseExistingServer: false,
+      timeout: 120000,
+      env: { VITE_SERVER_URL: `http://127.0.0.1:${API_PORT}` },
     },
   ],
-  webServer: {
-    command: 'npm run dev -- --host 127.0.0.1 --port 5173',
-    url: 'http://127.0.0.1:5173',
-    reuseExistingServer: !process.env.CI,
-    timeout: 120000,
-  },
 });

@@ -3,12 +3,15 @@ const Joi = require('joi');
 const prisma = require('../lib/db');
 const auth = require('../lib/enhancedAuth');
 const { recordAudit } = require('../lib/auditLog');
+const mailer = require('../lib/mailer');
+const QRCode = require('qrcode');
 
 const router = express.Router();
 
 // Validation schemas
 const loginSchema = Joi.object({
-  email: Joi.string().email().required(),
+  // Accepts either an email address or a username
+  email: Joi.string().trim().min(3).max(254).required(),
   password: Joi.string().min(8).required(),
   twoFactorCode: Joi.string().length(6).optional()
 });
@@ -18,7 +21,7 @@ const registerSchema = Joi.object({
   username: Joi.string().alphanum().min(3).max(30).optional(),
   password: Joi.string().min(6).required()
     .messages({
-      'string.min': 'Password must be at least 6 characters long'
+      'string.min': 'Password must be at least 8 characters long'
     }),
   displayName: Joi.string().min(1).max(50).optional()
 }).unknown(true);
@@ -26,9 +29,9 @@ const registerSchema = Joi.object({
 const passwordResetSchema = Joi.object({
   tokenId: Joi.string().uuid().required(),
   token: Joi.string().hex().length(64).required(),
-  newPassword: Joi.string().min(6).required()
+  newPassword: Joi.string().min(8).required()
     .messages({
-      'string.min': 'Password must be at least 6 characters long'
+      'string.min': 'Password must be at least 8 characters long'
     })
 });
 
@@ -73,9 +76,11 @@ router.post('/login', async (req, res) => {
     }
 
     // Find user
+    const identifier = email.toLowerCase();
     const user = await prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
+      where: identifier.includes('@') ? { email: identifier } : { username: identifier },
       include: {
+        profile: true,
         twoFactorAuth: true,
         userRoles: {
           include: {
@@ -123,6 +128,19 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
+    // Disabled accounts can't sign in
+    if (user.isActive === false) {
+      await auth.recordLoginAttempt({
+        userId: user.id,
+        email,
+        ipAddress: clientIp,
+        userAgent,
+        success: false,
+        failureReason: 'Account disabled'
+      });
+      return res.status(403).json({ error: 'This account has been disabled. Contact an administrator.' });
+    }
+
     // Check 2FA if enabled
     if (user.twoFactorAuth?.isEnabled) {
       if (!twoFactorCode) {
@@ -155,12 +173,13 @@ router.post('/login', async (req, res) => {
       userAgent,
       success: true
     });
+    await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
 
     // Create session
     const session = await auth.createSession(user.id, req);
 
     // Create refresh token
-    const refreshToken = await auth.createRefreshToken(user.id);
+    const refreshToken = await auth.createRefreshToken(user.id, session.id);
 
     // Create access token
     const userPayload = auth.normalizeUserPayload(user);
@@ -266,9 +285,20 @@ router.post('/register', async (req, res) => {
 
     // Create session and tokens
     const session = await auth.createSession(user.id, req);
-    const refreshToken = await auth.createRefreshToken(user.id);
+    const refreshToken = await auth.createRefreshToken(user.id, session.id);
     const userPayload = auth.normalizeUserPayload(user);
     const accessToken = auth.createAccessToken(userPayload);
+
+    // Ask the new user to confirm their email (non-blocking)
+    let devVerifyUrl;
+    try {
+      const verification = await auth.createEmailVerificationToken(user.id);
+      const verifyUrl = mailer.buildVerifyUrl(req.headers.origin, verification);
+      const { delivered } = await mailer.sendVerificationEmail(user.email, verifyUrl);
+      if (!delivered && process.env.NODE_ENV !== 'production') devVerifyUrl = verifyUrl;
+    } catch (mailError) {
+      console.error('Failed to send verification email:', mailError.message);
+    }
 
     // Record audit
     await recordAudit({
@@ -280,6 +310,7 @@ router.post('/register', async (req, res) => {
     });
 
     res.status(201).json({
+      devVerifyUrl,
       user: userPayload,
       accessToken,
       refreshToken: {
@@ -311,7 +342,7 @@ router.post('/refresh', async (req, res) => {
 
     // Verify refresh token
     const tokenData = await auth.verifyRefreshToken(refreshTokenId, refreshToken);
-    if (!tokenData) {
+    if (!tokenData || tokenData.user?.isActive === false) {
       return res.status(401).json({ error: 'Invalid or expired refresh token' });
     }
 
@@ -394,25 +425,28 @@ router.post('/password/forgot', async (req, res) => {
       });
     }
 
-    // Create password reset token
+    // Create password reset token and email the link
     const resetToken = await auth.createPasswordResetToken(user.id);
-
-    // TODO: Send email with reset link
-    // For now, return the token in development mode
-    console.log(`Password reset token for ${email}: ${resetToken.id}.${resetToken.token}`);
+    const resetUrl = mailer.buildResetUrl(req.headers.origin, resetToken);
+    let delivered = false;
+    try {
+      ({ delivered } = await mailer.sendPasswordResetEmail(user.email, resetUrl));
+    } catch (mailError) {
+      console.error('Failed to send password reset email:', mailError.message);
+    }
 
     await recordAudit({
       userId: user.id,
       action: 'password:reset:request',
       resource: 'User',
-      status: 'success',
-      details: 'Password reset requested'
+      status: delivered ? 'success' : 'pending',
+      details: delivered ? 'Password reset email sent' : 'Password reset requested (email not delivered)'
     });
 
     res.json({
       message: 'If an account exists with this email, a password reset link has been sent',
-      // Only in development:
-      devToken: process.env.NODE_ENV === 'development' ? `${resetToken.id}.${resetToken.token}` : undefined
+      // Local development without SMTP: hand the link back so the flow can be tested
+      devResetUrl: process.env.NODE_ENV !== 'production' && !delivered ? resetUrl : undefined
     });
 
   } catch (error) {
@@ -481,12 +515,15 @@ router.post('/2fa/setup', auth.requireAuth(), async (req, res) => {
     // Generate QR code URL (for TOTP apps like Google Authenticator)
     const issuer = 'KrimsonTrader';
     const accountName = req.authUser.email;
-    const qrCodeUrl = `otpauth://totp/${issuer}:${accountName}?secret=${setupData.secret}&issuer=${issuer}`;
+    const qrCodeUrl = `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(accountName)}?secret=${setupData.secret}&issuer=${issuer}`;
+    // Render the QR locally - sending the otpauth URL to a third-party QR service would leak the 2FA secret
+    const qrCodeDataUrl = await QRCode.toDataURL(qrCodeUrl, { margin: 1, width: 220 });
 
     res.json({
       secret: setupData.secret,
       backupCodes: setupData.backupCodes,
       qrCodeUrl,
+      qrCodeDataUrl,
       method
     });
 
@@ -575,6 +612,7 @@ router.get('/2fa/status', auth.requireAuth(), async (req, res) => {
 // Get active sessions
 router.get('/sessions', auth.requireAuth(), async (req, res) => {
   try {
+    const current = String(req.query.current || '');
     const sessions = await auth.getActiveSessions(req.authUser.id);
     res.json({
       sessions: sessions.map(s => ({
@@ -583,7 +621,7 @@ router.get('/sessions', auth.requireAuth(), async (req, res) => {
         userAgent: s.userAgent,
         lastActivity: s.lastActivity,
         expiresAt: s.expiresAt,
-        isCurrent: s.token === req.headers['x-session-token']?.split('.')[1] ? false : undefined
+        isCurrent: s.id === current
       }))
     });
   } catch (error) {
@@ -627,7 +665,7 @@ router.post('/password/change', auth.requireAuth(), async (req, res) => {
     // Validate new password - minimum 6 characters
     if (newPassword.length < 6) {
       return res.status(400).json({
-        error: 'Password must be at least 6 characters long'
+        error: 'Password must be at least 8 characters long'
       });
     }
 
@@ -670,6 +708,146 @@ router.post('/password/change', auth.requireAuth(), async (req, res) => {
 
   } catch (error) {
     console.error('Password change error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ==================== DEVICES ====================
+
+// Sign out every other device (keeps the caller's session)
+router.post('/sessions/revoke-others', auth.requireAuth(), async (req, res) => {
+  try {
+    const current = String(req.body.currentSessionId || '');
+    const sessions = await prisma.session.findMany({
+      where: { userId: req.authUser.id, isValid: true, id: { not: current } },
+      select: { id: true }
+    });
+    for (const s of sessions) await auth.invalidateSession(s.id);
+    // Refresh tokens issued before sessions were tracked have no sessionId - revoke those too
+    await prisma.refreshToken.updateMany({
+      where: { userId: req.authUser.id, isRevoked: false, OR: [{ sessionId: null }, { sessionId: { not: current } }] },
+      data: { isRevoked: true }
+    });
+    await recordAudit({ userId: req.authUser.id, action: 'session:revoke-others', resource: 'Session', status: 'success', details: `Signed out ${sessions.length} other device(s)` });
+    res.json({ revoked: sessions.length });
+  } catch (error) {
+    console.error('Revoke other sessions error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ==================== EMAIL VERIFICATION ====================
+
+router.post('/email/verify', async (req, res) => {
+  try {
+    const { id, token } = req.body || {};
+    if (typeof id !== 'string' || typeof token !== 'string') {
+      return res.status(400).json({ error: 'Invalid verification link' });
+    }
+    const userId = await auth.verifyEmailToken(id, token);
+    if (!userId) return res.status(400).json({ error: 'This verification link is invalid or has expired' });
+    await recordAudit({ userId, action: 'user:email-verified', resource: 'User', status: 'success', details: 'Email address verified' });
+    res.json({ message: 'Email verified' });
+  } catch (error) {
+    console.error('Email verify error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/email/resend', auth.requireAuth(), async (req, res) => {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.authUser.id } });
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (user.emailVerified) return res.json({ message: 'Email already verified', alreadyVerified: true });
+    const verification = await auth.createEmailVerificationToken(user.id);
+    const verifyUrl = mailer.buildVerifyUrl(req.headers.origin, verification);
+    const { delivered } = await mailer.sendVerificationEmail(user.email, verifyUrl);
+    res.json({
+      message: 'Verification email sent',
+      devVerifyUrl: !delivered && process.env.NODE_ENV !== 'production' ? verifyUrl : undefined
+    });
+  } catch (error) {
+    console.error('Email resend error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.get('/me', auth.requireAuth(), async (req, res) => {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.authUser.id }, select: { emailVerified: true, createdAt: true } });
+    res.json(user);
+  } catch (error) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ==================== YOUR DATA ====================
+
+// Download everything stored about the signed-in user (no password hashes or secrets)
+router.get('/account/export', auth.requireAuth(), async (req, res) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: req.authUser.id },
+      include: {
+        profile: true,
+        userRoles: { include: { role: true } },
+        trades: { include: { notes: true, images: true }, orderBy: { startDate: 'asc' } },
+        playbookSetups: true,
+        journalEntries: { orderBy: { date: 'asc' } },
+      }
+    });
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    const parse = (v) => { try { return v ? JSON.parse(v) : []; } catch { return []; } };
+    const p = user.profile;
+    const data = {
+      exportedAt: new Date().toISOString(),
+      account: {
+        email: user.email,
+        username: user.username,
+        emailVerified: user.emailVerified,
+        createdAt: user.createdAt,
+        roles: user.userRoles.map((ur) => ur.role.name),
+      },
+      profile: p && {
+        displayName: p.displayName, pipValue: p.pipValue, theme: p.theme, startingBalance: p.startingBalance,
+        dailyLossLimit: p.dailyLossLimit, maxTradesPerDay: p.maxTradesPerDay, monthlyTarget: p.monthlyTarget, maxRiskPct: p.maxRiskPct,
+      },
+      trades: user.trades.map(({ userId: _userId, mistakes, rulesChecked, ...t }) => ({ ...t, mistakes: parse(mistakes), rulesChecked: parse(rulesChecked) })),
+      playbook: user.playbookSetups.map(({ userId: _userId, rules, ...setup }) => ({ ...setup, rules: parse(rules) })),
+      journal: user.journalEntries.map(({ userId: _userId, ...entry }) => entry),
+    };
+    await recordAudit({ userId: user.id, action: 'account:export', resource: 'User', status: 'success', details: `Exported ${data.trades.length} trades` });
+    res.setHeader('Content-Disposition', `attachment; filename="krimson-export-${new Date().toISOString().slice(0, 10)}.json"`);
+    res.json(data);
+  } catch (error) {
+    console.error('Account export error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Permanently delete the signed-in user's account (requires the current password)
+router.post('/account/delete', auth.requireAuth(), async (req, res) => {
+  try {
+    const { password } = req.body || {};
+    const user = await prisma.user.findUnique({ where: { id: req.authUser.id }, include: { userRoles: { include: { role: true } } } });
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (typeof password !== 'string' || !auth.verifyPassword(password, user.password)) {
+      return res.status(401).json({ error: 'Incorrect password' });
+    }
+    const isAdminUser = user.userRoles.some((ur) => ur.role.name === 'admin');
+    if (isAdminUser) {
+      const otherAdmins = await prisma.user.count({
+        where: { id: { not: user.id }, isActive: true, userRoles: { some: { role: { name: 'admin' } } } }
+      });
+      if (otherAdmins === 0) {
+        return res.status(400).json({ error: 'You are the only active admin. Make someone else an admin before deleting your account.' });
+      }
+    }
+    await recordAudit({ userId: null, action: 'account:delete', resource: `User:${user.id}`, status: 'success', details: `Account ${user.email} deleted by its owner` });
+    await prisma.user.delete({ where: { id: user.id } });
+    res.json({ message: 'Account deleted' });
+  } catch (error) {
+    console.error('Account delete error:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
 });

@@ -1,14 +1,24 @@
 const crypto = require('crypto');
 const prisma = require('./db');
 
-const SECRET = process.env.AUTH_SECRET || 'krimson-secret-2026';
-const REFRESH_SECRET = process.env.REFRESH_SECRET || 'krimson-refresh-secret-2026';
+// Signing secret. Production must provide AUTH_SECRET - a guessable default would let anyone
+// forge login tokens. Local development falls back to a per-process random secret.
+function resolveSecret() {
+  if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('AUTH_SECRET environment variable is required in production');
+  }
+  console.warn('[auth] AUTH_SECRET is not set - using a random development secret (logins reset on restart)');
+  return crypto.randomBytes(32).toString('hex');
+}
+const SECRET = resolveSecret();
 
 // Token TTL settings
 const ACCESS_TOKEN_TTL = 15 * 60; // 15 minutes
 const REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60; // 7 days
-const SESSION_TTL = 30 * 60; // 30 minutes
+const SESSION_TTL = REFRESH_TOKEN_TTL; // a device session lives as long as its refresh token
 const PASSWORD_RESET_TTL = 60 * 60; // 1 hour
+const EMAIL_VERIFICATION_TTL = 48 * 60 * 60; // 48 hours
 
 // Password hashing settings
 const HASH_ITERATIONS = 120000;
@@ -89,7 +99,7 @@ function verifyAccessToken(token) {
 
 // ==================== REFRESH TOKENS ====================
 
-async function createRefreshToken(userId) {
+async function createRefreshToken(userId, sessionId = null) {
   const tokenId = crypto.randomUUID();
   const token = crypto.randomBytes(64).toString('hex');
   const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL * 1000);
@@ -100,10 +110,11 @@ async function createRefreshToken(userId) {
       userId,
       token: hashPassword(token), // Hash the token for storage
       expiresAt,
+      sessionId,
     }
   });
 
-  return { id: tokenId, token, expiresAt };
+  return { id: tokenId, token, expiresAt, sessionId };
 }
 
 async function verifyRefreshToken(tokenId, plainToken) {
@@ -135,7 +146,15 @@ async function revokeAllUserRefreshTokens(userId) {
 }
 
 async function rotateRefreshToken(oldTokenId, userId) {
-  const newToken = await createRefreshToken(userId);
+  const old = await prisma.refreshToken.findUnique({ where: { id: oldTokenId }, select: { sessionId: true } });
+  const newToken = await createRefreshToken(userId, old?.sessionId || null);
+  if (old?.sessionId) {
+    // Keep the device session alive while it keeps refreshing
+    await prisma.session.updateMany({
+      where: { id: old.sessionId, isValid: true },
+      data: { lastActivity: new Date(), expiresAt: newToken.expiresAt }
+    });
+  }
   await prisma.refreshToken.update({
     where: { id: oldTokenId },
     data: { isRevoked: true, replacedBy: newToken.id }
@@ -182,10 +201,41 @@ async function validateSession(sessionId, plainToken) {
 }
 
 async function invalidateSession(sessionId) {
-  await prisma.session.update({
+  await prisma.session.updateMany({
     where: { id: sessionId },
     data: { isValid: false }
   });
+  // Signing a device out must also stop it from refreshing its access token
+  await prisma.refreshToken.updateMany({
+    where: { sessionId, isRevoked: false },
+    data: { isRevoked: true }
+  });
+}
+
+// ==================== EMAIL VERIFICATION ====================
+
+async function createEmailVerificationToken(userId) {
+  await prisma.emailVerification.deleteMany({ where: { userId, usedAt: null } });
+  const plainToken = crypto.randomBytes(32).toString('hex');
+  const record = await prisma.emailVerification.create({
+    data: {
+      userId,
+      token: hashPassword(plainToken),
+      expiresAt: new Date(Date.now() + EMAIL_VERIFICATION_TTL * 1000),
+    }
+  });
+  return { id: record.id, token: plainToken, expiresAt: record.expiresAt };
+}
+
+async function verifyEmailToken(id, plainToken) {
+  const record = await prisma.emailVerification.findUnique({ where: { id } });
+  if (!record || record.usedAt || record.expiresAt < new Date()) return null;
+  if (!verifyPassword(plainToken, record.token)) return null;
+  await prisma.$transaction([
+    prisma.emailVerification.update({ where: { id }, data: { usedAt: new Date() } }),
+    prisma.user.update({ where: { id: record.userId }, data: { emailVerified: true } }),
+  ]);
+  return record.userId;
 }
 
 async function invalidateAllUserSessions(userId) {
@@ -632,6 +682,10 @@ module.exports = {
   isAdmin,
   requireAuth,
   requireAdmin,
+
+  // Email verification
+  createEmailVerificationToken,
+  verifyEmailToken,
 
   // Constants
   ACCESS_TOKEN_TTL,

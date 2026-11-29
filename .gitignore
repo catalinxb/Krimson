@@ -29,4 +29,20 @@ dist-ssr
 .env.*.local
 backend/.env
 backend/dev.db
+backend/prisma/schema.dev.prisma
+backend/prisma/schema.test.prisma
+backend/prisma/test.db*
+backend/prisma/e2e.db*
+backend/prisma/schema.e2e.prisma
 backend/*.db
+
+# Secrets & local data (never commit)
+backend/.env.production
+backend/prisma/dev.db
+backend/prisma/dev.db-journal
+
+# Generated test & coverage output
+coverage/
+backend/coverage/
+playwright-report/
+test-results/

@@ -15,8 +15,12 @@ services:
         value: 0.0.0.0
       - key: USE_HTTPS
         value: false
+      # PostgreSQL connection string (schema.prisma uses provider = "postgresql").
+      # Set it in the Render dashboard, e.g. from a Render or Neon Postgres instance.
       - key: DATABASE_URL
-        value: file:./dev.db
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
       - key: SESSION_TIMEOUT_SECONDS
         value: 1800
       - key: ALLOWED_ORIGINS
