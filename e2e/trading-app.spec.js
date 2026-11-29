@@ -1,132 +1,98 @@
 import { test, expect } from '@playwright/test';
+import { ADMIN, registerUser, login } from './helpers';
 
-test.describe('Authentication Flow', () => {
-  test('should open login from the landing page', async ({ page }) => {
-    await page.goto('/');
+test.describe('Trading journal', () => {
+    test('log a detailed trade, find it, add a note, and it persists', async ({ page }) => {
+        await registerUser(page);
 
-    await expect(page.locator('h1').filter({ hasText: 'KRIMSON' })).toBeVisible();
-    await expect(page.locator('p').filter({ hasText: 'Invisible in the noise. Clear in the books.' })).toBeVisible();
+        await page.getByRole('button', { name: /new trade/i }).click();
+        await page.fill('#asset', 'xau/usd');
+        await page.fill('#entry', '2350');
+        await page.fill('#exit', '2380');
+        await page.fill('#stopLoss', '2340');
+        await page.fill('#positionSize', '2');
+        await page.fill('#fees', '4');
+        await page.fill('#setup', 'London breakout');
+        await page.selectOption('#session', 'london');
+        await page.getByRole('button', { name: 'Early exit' }).click();
+        await page.getByRole('button', { name: 'Create' }).click();
+        await expect(page.getByText('Trade logged')).toBeVisible();
 
-    await page.click('button:has-text("Enter Terminal")');
+        // 2 x 30 - 4 = +$56.00 and +3.00R
+        const row = page.locator('tbody tr').filter({ hasText: 'XAU/USD' });
+        await expect(row).toContainText('+$56.00');
+        await expect(row).toContainText('+3.00R');
 
-    await expect(page).toHaveURL(/.*login/);
-    await expect(page.locator('h1').filter({ hasText: 'KRIMSON' })).toBeVisible();
-    await expect(page.locator('button:has-text("Initialize Session")')).toBeVisible();
-  });
+        await page.fill('[aria-label="Search trades"]', 'early exit');
+        await expect(page.locator('tbody tr')).toHaveCount(1);
 
-  test('should navigate from login to terminal after sign in', async ({ page }) => {
-    await page.goto('/login');
+        await row.click();
+        await page.fill('[aria-label="New note"]', 'Hold the runner next time');
+        await page.getByRole('button', { name: 'Add note' }).click();
+        await expect(page.getByText('Hold the runner next time')).toBeVisible();
 
-    await page.fill('input[type="email"]', 'test@example.com');
-    await page.fill('input[type="password"]', 'password123');
-    await page.click('button:has-text("Initialize Session")');
-
-    await expect(page).toHaveURL(/.*terminal/);
-    await expect(page.locator('h1').filter({ hasText: 'Trading Terminal' })).toBeVisible();
-  });
-});
-
-test.describe('CRUD Operations', () => {
-  test.beforeEach(async ({ page }) => {
-    await page.context().clearCookies();
-    await page.addInitScript(() => {
-      window.localStorage.clear();
-      window.sessionStorage.clear();
+        await page.reload();
+        await expect(page.getByText('Hold the runner next time')).toBeVisible();
+        await expect(page.getByText('London breakout').first()).toBeVisible();
     });
-    await page.goto('/login');
 
-    await page.fill('input[type="email"]', 'test@example.com');
-    await page.fill('input[type="password"]', 'password123');
-    await page.click('button:has-text("Initialize Session")');
+    test('demo data, playbook checklist and plan adherence', async ({ page }) => {
+        await registerUser(page);
+        await page.getByRole('button', { name: /load demo trades/i }).click();
+        await expect(page.getByText(/loaded 10 demo trades/i)).toBeVisible();
 
-    await expect(page).toHaveURL(/.*terminal/);
-    await expect(page.locator('h1').filter({ hasText: 'Trading Terminal' })).toBeVisible();
-  });
+        await page.goto('/playbook');
+        await expect(page.getByRole('heading', { name: 'London breakout' })).toBeVisible();
 
-  test('should create a new trade', async ({ page }) => {
-    // Click New Trade button
-    await page.click('button:has-text("New Trade")');
-    
-    // Fill the inputs inside the Dialog
-    await page.getByLabel('Asset').fill('ADA-TEST/USDT');
-    await page.getByLabel('Entry Price').fill('0.5');
-    await page.getByLabel('Exit Price').fill('0.6');
-    
-    // Click Create
-    await page.click('button:has-text("Create")');
-    
-    // Verify it appeared in the table
-    await expect(page.locator('tbody tr', { hasText: 'ADA-TEST/USDT' }).first()).toBeVisible();
-  });
-
-  test('should edit an existing trade', async ({ page }) => {
-    // Setup: Create a uniquely named trade so the edit target is unambiguous
-    await page.click('button:has-text("New Trade")');
-    await page.getByLabel('Asset').fill('TRADE-EDIT-TEST/USDT');
-    await page.getByLabel('Entry Price').fill('0.5');
-    await page.getByLabel('Exit Price').fill('0.6');
-    await page.click('button:has-text("Create")');
-
-    const tradeRow = page.locator('tbody tr', { hasText: 'TRADE-EDIT-TEST/USDT' }).first();
-    await tradeRow.locator('[title="Edit"]').click();
-    await expect(page.getByLabel('Asset')).toHaveValue('TRADE-EDIT-TEST/USDT');
-
-    await page.getByLabel('Asset').fill('TRADE-EDIT-TEST/USDT-UPDATED');
-    await page.click('button:has-text("Update")');
-
-    await expect(page.locator('tbody tr', { hasText: 'TRADE-EDIT-TEST/USDT-UPDATED' }).first()).toBeVisible();
-  });
-
-  test('should delete a trade', async ({ page }) => {
-    // Setup: Create a uniquely named trade so delete target is unambiguous
-    await page.click('button:has-text("New Trade")');
-    await page.fill('input[placeholder="e.g., BTC/USDT"]', 'DELETE-TEST/USDT');
-    await page.getByLabel('Entry Price').fill('1');
-    await page.getByLabel('Exit Price').fill('2');
-    await page.click('button:has-text("Create")');
-
-    const tradeRow = page.locator('tbody tr', { hasText: 'DELETE-TEST/USDT' }).first();
-    page.on('dialog', dialog => dialog.accept());
-    await tradeRow.locator('[title="Delete"]').click();
-
-    await expect(page.locator('tbody tr', { hasText: 'DELETE-TEST/USDT' })).toHaveCount(0);
-  });
-});
-
-test.describe('Cookie Tracking', () => {
-  test.beforeEach(async ({ page }) => {
-    await page.context().clearCookies();
-    await page.addInitScript(() => {
-      window.localStorage.clear();
-      window.sessionStorage.clear();
+        await page.goto('/vault');
+        await expect(page.getByText(/you followed your plan on/i)).toBeVisible();
     });
-  });
 
-  test('should track user activity in cookies', async ({ page }) => {
-    await page.goto('/login');
+    test('CSV import maps broker columns automatically', async ({ page }) => {
+        await registerUser(page);
+        await page.getByRole('button', { name: /^import$/i }).click();
+        const csv = [
+            'Open Time,Type,Size,Symbol,Price,S / L,T / P,Close Time,Price,Commission,Profit',
+            '2026.11.03 08:05:00,buy,1.00,EURUSD,1.0842,1.0820,1.0890,2026.11.03 11:10:00,1.0884,-7,420',
+            '2026.11.04 09:00:00,sell,0.50,GBPUSD,1.2710,1.2740,1.2650,2026.11.04 10:00:00,1.2735,-3.5,-125',
+        ].join('\n');
+        await page.locator('input[type=file]').setInputFiles({ name: 'mt4.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
+        await expect(page.getByText('2 ready')).toBeVisible();
+        await page.getByRole('button', { name: 'Import 2 trades' }).click();
+        await expect(page.getByText('Imported 2 trades')).toBeVisible();
+        // Profit column is used as the actual P&L, commission as fees: 420 - 7 = 413
+        await expect(page.locator('tbody tr').filter({ hasText: 'EURUSD' })).toContainText('+$413.00');
+    });
 
-    await page.fill('input[type="email"]', 'test@example.com');
-    await page.fill('input[type="password"]', 'password123');
-    await page.click('button:has-text("Initialize Session")');
+    test('daily journal entries save', async ({ page }) => {
+        await registerUser(page);
+        await page.goto('/journal');
+        await page.fill('#premarket', 'Only trade the London open.');
+        await page.getByRole('radio', { name: /4 · good/i }).click();
+        await page.getByRole('button', { name: 'Save' }).click();
+        await expect(page.getByText('Journal saved')).toBeVisible();
+        await page.reload();
+        await expect(page.locator('#premarket')).toHaveValue('Only trade the London open.');
+    });
 
-    await expect(page).toHaveURL(/.*terminal/);
-    await expect(page.locator('h1').filter({ hasText: 'Trading Terminal' })).toBeVisible();
+    test('risk rules show on the terminal', async ({ page }) => {
+        await registerUser(page);
+        await page.goto('/profile?section=risk');
+        await page.fill('#startingBalance', '10000');
+        await page.fill('#dailyLossLimit', '200');
+        await page.fill('#maxTradesPerDay', '3');
+        await page.getByRole('button', { name: /save account & risk rules/i }).click();
+        await expect(page.getByText('Account & risk rules saved')).toBeVisible();
 
-    await page.waitForFunction(() => document.cookie.includes('activity_count='));
+        await page.goto('/terminal');
+        await expect(page.getByLabel('Risk rules')).toContainText('Daily loss limit $200.00');
+        await expect(page.getByText('Account balance')).toBeVisible();
+    });
 
-    const cookies = await page.context().cookies();
-    const activityCookie = cookies.find((c) => c.name === 'activity_count');
-    expect(activityCookie).toBeTruthy();
-    expect(parseInt(activityCookie.value)).toBeGreaterThan(0);
-  });
-
-  test('should save user preferences', async ({ page }) => {
-    await page.goto('/login');
-
-    await page.fill('input[type="email"]', 'test@example.com');
-    await page.fill('input[type="password"]', 'password123');
-    await page.click('button:has-text("Initialize Session")');
-
-    await expect(page.locator('text=Trading Terminal')).toBeVisible();
-  });
+    test('admin can manage users', async ({ page }) => {
+        await login(page, ADMIN);
+        await page.goto('/admin/users');
+        await expect(page.getByRole('heading', { name: 'User management' })).toBeVisible();
+        await expect(page.locator('tbody tr').first()).toBeVisible();
+    });
 });

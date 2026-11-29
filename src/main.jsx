@@ -4,6 +4,7 @@ import { BrowserRouter } from 'react-router-dom'
 import { ThemeProvider } from './context/ThemeContext'
 import { AuthProvider } from './context/AuthContext'
 import { TradeProvider } from './context/TradeContext'
+import { ToastProvider, ConfirmProvider } from './components/feedback'
 import App from './App.jsx'
 import './index.css'
 
@@ -12,7 +13,11 @@ ReactDOM.createRoot(document.getElementById('root')).render(
         <AuthProvider>
             <ThemeProvider>
                 <TradeProvider>
-                    <App />
+                    <ToastProvider>
+                        <ConfirmProvider>
+                            <App />
+                        </ConfirmProvider>
+                    </ToastProvider>
                 </TradeProvider>
             </ThemeProvider>
         </AuthProvider>

@@ -13,7 +13,6 @@ export default defineConfig(({ mode }) => {
 
   // Use VITE_SERVER_URL for LAN setup, default to localhost
   const serverUrl = env.VITE_SERVER_URL || 'http://localhost:3001'
-  const wsUrl = serverUrl.replace('http', 'ws')
 
   // Safely extract the production environment port mapped by Railway
   const productionPort = process.env.PORT ? parseInt(process.env.PORT, 10) : 8080
@@ -53,7 +52,7 @@ export default defineConfig(({ mode }) => {
       allowedHosts: ['.railway.app', '.vercel.app', '.render.com', 'krimson-frontend.vercel.app']
     },
     build: {
-      minify: false,
+      minify: true,
       target: 'es2015'
     },
     test: {

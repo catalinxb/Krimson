@@ -15,8 +15,15 @@ const renderWithProviders = (ui) => {
     );
 };
 
+// The app no longer ships demo trades, so tests seed the (guest) local cache explicitly.
+const SEED_TRADES = [
+    { id: 1, asset: "BTC/USDT", entry: 42500, exit: 45200, pnl: 2700, pnlPercent: 6.35, status: "winner", direction: "long", startDate: "2026-03-15T09:30:00.000Z", endDate: "2026-03-16T14:45:00.000Z", pips: 270, review: "Breakout above resistance.", mistakes: [] },
+    { id: 2, asset: "ETH/USDT", entry: 2850, exit: 2720, pnl: -130, pnlPercent: -4.56, status: "loser", direction: "long", startDate: "2026-03-14T11:00:00.000Z", endDate: "2026-03-15T16:20:00.000Z", pips: -130, review: "Failed breakout.", mistakes: ["FOMO entry"] },
+];
+
 beforeEach(() => {
     window.localStorage.clear();
+    window.localStorage.setItem('krimson_trades:guest', JSON.stringify(SEED_TRADES));
     if (typeof window.navigator !== 'undefined') {
         Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
     }
@@ -136,5 +143,30 @@ describe('MasterTablePage CRUD Operations', () => {
         
         expect(screen.getByText('Previous')).toBeInTheDocument(); // Pagination previous button
         expect(screen.getByText('Next')).toBeInTheDocument(); // Pagination next button
+    });
+});
+describe('MasterTablePage search & filters', () => {
+    it('filters the trade log by search text', async () => {
+        renderWithProviders(<MasterTablePage />);
+        fireEvent.change(screen.getByLabelText('Search trades'), { target: { value: 'eth' } });
+        await waitFor(() => {
+            expect(screen.queryByText('BTC/USDT')).not.toBeInTheDocument();
+            expect(screen.getByText('ETH/USDT')).toBeInTheDocument();
+        });
+    });
+
+    it('searches mistakes too and shows an empty state when nothing matches', async () => {
+        renderWithProviders(<MasterTablePage />);
+        fireEvent.change(screen.getByLabelText('Search trades'), { target: { value: 'fomo' } });
+        await waitFor(() => expect(screen.getByText('ETH/USDT')).toBeInTheDocument());
+        fireEvent.change(screen.getByLabelText('Search trades'), { target: { value: 'zzz-nothing' } });
+        await waitFor(() => expect(screen.getByText('No matching trades')).toBeInTheDocument());
+    });
+
+    it('shows no demo trades for a brand-new user', () => {
+        window.localStorage.clear();
+        renderWithProviders(<MasterTablePage />);
+        expect(screen.queryByText('BTC/USDT')).not.toBeInTheDocument();
+        expect(screen.getByText('No trades yet')).toBeInTheDocument();
     });
 });

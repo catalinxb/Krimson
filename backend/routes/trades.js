@@ -3,17 +3,16 @@ const Joi = require('joi');
 const prisma = require('../lib/db');
 const auth = require('../lib/enhancedAuth');
 const { recordAudit, getAuditLogs } = require('../lib/auditLog');
-const { broadcast } = require('../lib/websocket');
-const { addChatMessage, getChatMessages } = require('../lib/chatDb');
 const router = express.Router();
 
 // Auth rate limiting store and configuration
 const authRateLimitStore = new Map();
 const AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const AUTH_RATE_LIMIT_MAX_REQUESTS = 5;
+const AUTH_RATE_LIMIT_MAX_REQUESTS = 20; // per IP per window - enough for typos, too few for brute force
 
 // Auth rate limiting middleware
 function authRateLimit(req, res, next) {
+  if (process.env.NODE_ENV === 'test') return next();
   const key = req.ip || req.connection.remoteAddress || 'unknown';
   const now = Date.now();
 
@@ -48,41 +47,13 @@ router.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-const initialTrades = [
-  {
-    asset: 'BTC/USDT',
-    entry: 42500,
-    exit: 45200,
-    direction: 'long',
-    status: 'winner',
-    startDate: '2026-03-15T09:30:00.000Z',
-    endDate: '2026-03-16T14:45:00.000Z',
-    review: 'Strong bullish momentum confirmed on 4H chart. Entry taken after breakout above resistance.',
-    pips: 270
-  },
-  {
-    asset: 'ETH/USDT',
-    entry: 2850,
-    exit: 2720,
-    direction: 'long',
-    status: 'loser',
-    startDate: '2026-03-14T11:00:00.000Z',
-    endDate: '2026-03-15T16:20:00.000Z',
-    review: 'Failed breakout, should have respected the bearish divergence.',
-    pips: -130
-  }
-];
-
-const initialNotes = [
-  {
-    tradeIndex: 0,
-    content: 'Market momentum call was confirmed by both RSI and volume.'
-  }
-];
-
 // Validation schemas
+const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1H', '4H', '1D', '1W'];
+const MAX_IMAGES_PER_TRADE = 12;
+const MAX_IMAGE_LENGTH = 3 * 1024 * 1024; // ~3MB per data URL after client-side compression
+
 const tradeSchema = Joi.object({
-  asset: Joi.string().min(1).max(20).required(),
+  asset: Joi.string().trim().min(1).max(30).required(),
   entry: Joi.number().positive().required(),
   exit: Joi.number().positive().required(),
   direction: Joi.string().valid('long', 'short').required(),
@@ -90,30 +61,62 @@ const tradeSchema = Joi.object({
   startDate: Joi.date().iso().required(),
   endDate: Joi.date().iso().min(Joi.ref('startDate')).required(),
   pips: Joi.number().integer().allow(null),
-  review: Joi.string().max(1000).allow('')
+  review: Joi.string().max(5000).allow('', null),
+  stopLoss: Joi.number().positive().allow(null),
+  takeProfit: Joi.number().positive().allow(null),
+  positionSize: Joi.number().positive().allow(null),
+  fees: Joi.number().min(0).allow(null),
+  setup: Joi.string().trim().max(60).allow('', null),
+  session: Joi.string().valid('asia', 'london', 'newyork', 'overlap', 'other').allow('', null),
+  emotion: Joi.string().valid('calm', 'confident', 'anxious', 'fearful', 'greedy', 'frustrated', 'bored', 'euphoric').allow('', null),
+  confidence: Joi.number().integer().min(1).max(5).allow(null),
+  mistakes: Joi.array().items(Joi.string().trim().max(40)).max(12).allow(null),
+  actualPnl: Joi.number().allow(null),
+  followedPlan: Joi.boolean().allow(null),
+  rulesChecked: Joi.array().items(Joi.string().trim().max(200)).max(30).allow(null),
+  // Omit `images` to keep existing images untouched; pass [] to clear them.
+  images: Joi.array().items(Joi.object({
+    url: Joi.string().pattern(/^data:image\/(png|jpe?g|webp|gif);base64,/).max(MAX_IMAGE_LENGTH).required(),
+    timeframe: Joi.string().valid(...TIMEFRAMES).default('1H'),
+  }).unknown(true)).max(MAX_IMAGES_PER_TRADE).allow(null)
 });
 
-const userSchema = Joi.object({
-  email: Joi.string().email().required(),
-  username: Joi.string().alphanum().min(3).max(30).optional(),
-  password: Joi.string().min(8).required()
-});
+// Fields shared by create + update
+function tradeData(v) {
+  return {
+    asset: v.asset.toUpperCase(),
+    entry: v.entry,
+    exit: v.exit,
+    direction: v.direction,
+    status: v.status,
+    startDate: new Date(v.startDate),
+    endDate: new Date(v.endDate),
+    review: v.review || null,
+    pips: v.pips ?? null,
+    stopLoss: v.stopLoss ?? null,
+    takeProfit: v.takeProfit ?? null,
+    positionSize: v.positionSize ?? null,
+    fees: v.fees ?? null,
+    setup: v.setup ? v.setup.trim() : null,
+    session: v.session || null,
+    emotion: v.emotion || null,
+    confidence: v.confidence ?? null,
+    mistakes: Array.isArray(v.mistakes) && v.mistakes.length ? JSON.stringify([...new Set(v.mistakes.filter(Boolean))]) : null,
+    actualPnl: v.actualPnl ?? null,
+    followedPlan: v.followedPlan ?? null,
+    rulesChecked: Array.isArray(v.rulesChecked) && v.rulesChecked.length ? JSON.stringify(v.rulesChecked) : null,
+  };
+}
 
-const profileSchema = Joi.object({
-  displayName: Joi.string().max(50).allow(''),
-  pipValue: Joi.number().positive().default(1.0),
-  theme: Joi.string().valid('dark', 'light').default('dark')
-});
-
-const roleSchema = Joi.object({
-  name: Joi.string().min(3).max(50).required(),
-  description: Joi.string().max(250).allow('')
-});
-
-const permissionSchema = Joi.object({
-  name: Joi.string().min(3).max(100).required(),
-  description: Joi.string().max(250).allow('')
-});
+function parseMistakes(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
 
 // Helper functions
 function calculatePnL(entry, exit, direction) {
@@ -136,21 +139,40 @@ function calculateDuration(startDate, endDate) {
 function formatTrade(trade, notes = []) {
   const pnl = calculatePnL(trade.entry, trade.exit, trade.direction);
   const pnlPercent = calculatePnLPercent(pnl, trade.entry);
+  const risk = trade.stopLoss ? Math.abs(trade.entry - trade.stopLoss) : 0;
+  const rMultiple = risk > 0 ? Math.round((pnl / risk) * 100) / 100 : null;
   return {
+    stopLoss: trade.stopLoss ?? null,
+    takeProfit: trade.takeProfit ?? null,
+    positionSize: trade.positionSize ?? null,
+    fees: trade.fees ?? null,
+    setup: trade.setup ?? null,
+    session: trade.session ?? null,
+    emotion: trade.emotion ?? null,
+    confidence: trade.confidence ?? null,
+    mistakes: parseMistakes(trade.mistakes),
+    actualPnl: trade.actualPnl ?? null,
+    followedPlan: trade.followedPlan ?? null,
+    rulesChecked: parseMistakes(trade.rulesChecked),
+    rMultiple,
+    images: Array.isArray(trade.images)
+      ? trade.images.map((img) => ({ id: img.id, url: img.url, timeframe: img.timeframe }))
+      : [],
+    imageCount: trade._count?.images ?? (Array.isArray(trade.images) ? trade.images.length : 0),
     id: trade.id,
     asset: trade.asset,
     entry: trade.entry,
     exit: trade.exit,
-    pnl: Math.round(pnl * 100) / 100,
+    pnl: roundPrice(pnl),
     pnlPercent: Math.round(pnlPercent * 100) / 100,
     status: trade.status,
     direction: trade.direction,
     startDate: trade.startDate.toISOString(),
     endDate: trade.endDate.toISOString(),
-    pips: trade.pips != null ? trade.pips : Math.round(pnl),
+    pips: trade.pips ?? null, // never invent pips - P&L would be computed from a fake pip count
     review: trade.review || null,
     duration: calculateDuration(trade.startDate, trade.endDate),
-    noteCount: notes.length,
+    noteCount: trade._count?.notes ?? notes.length,
     notes: notes.map((note) => ({
       id: note.id,
       tradeId: note.tradeId,
@@ -175,51 +197,6 @@ function formatTradePage(trades, total, page, limit) {
       pages: Math.ceil(total / limit)
     }
   };
-}
-
-function requireAuth(permission) {
-  return (req, res, next) => {
-    const user = req.authUser;
-    if (!user) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-    // DISABLED
-    // if (permission && !auth.hasPermission(user, permission)) {
-    //   return res.status(403).json({ error: 'Permission denied' });
-    // }
-    next();
-  };
-}
-
-function requireAdmin(req, res, next) {
-  const user = req.authUser;
-  if (!user) {
-    return res.status(401).json({ error: 'Authentication required' });
-  }
-  // DISABLED
-  // if (!auth.isAdmin(user)) {
-  //   return res.status(403).json({ error: 'Admin permission required' });
-  // }
-  next();
-}
-
-async function auditRequest(req, action, status, details = '') {
-  try {
-    await recordAudit({
-      userId: req.authUser?.id || null,
-      action,
-      resource: req.originalUrl,
-      status,
-      details,
-      metadata: {
-        method: req.method,
-        ip: req.ip,
-        body: req.body
-      }
-    });
-  } catch (err) {
-    console.error('Failed to record audit log', err);
-  }
 }
 
 function detectSuspiciousUsers(logs) {
@@ -309,106 +286,6 @@ function detectSuspiciousUsers(logs) {
   return observations.sort((a, b) => new Date(b.lastActivity) - new Date(a.lastActivity));
 }
 
-async function ensureAuthenticatedGraphql(user) {
-  if (!user) {
-    throw new Error('Authentication required for GraphQL operations');
-  }
-}
-
-async function resetTrades() {
-  await prisma.note.deleteMany();
-  await prisma.trade.deleteMany();
-  await prisma.userRole.deleteMany();
-  await prisma.rolePermission.deleteMany();
-  await prisma.profile.deleteMany();
-  await prisma.role.deleteMany();
-  await prisma.permission.deleteMany();
-  await prisma.user.deleteMany();
-
-  const user = await prisma.user.create({
-    data: {
-      email: 'trader@example.com',
-      password: 'password123'
-    }
-  });
-
-  const adminRole = await prisma.role.create({
-    data: {
-      name: 'admin',
-      description: 'Full access to all system features and trade management.'
-    }
-  });
-
-  const userRole = await prisma.role.create({
-    data: {
-      name: 'trader',
-      description: 'Standard trader role with limited trade and chat permissions.'
-    }
-  });
-
-  const permissions = await Promise.all([
-    prisma.permission.create({ data: { name: 'trade:view', description: 'View trades' } }),
-    prisma.permission.create({ data: { name: 'trade:create', description: 'Create trades' } }),
-    prisma.permission.create({ data: { name: 'trade:update', description: 'Update trades' } }),
-    prisma.permission.create({ data: { name: 'trade:delete', description: 'Delete trades' } }),
-    prisma.permission.create({ data: { name: 'chat:send', description: 'Send chat messages' } }),
-    prisma.permission.create({ data: { name: 'chat:view', description: 'View chat room' } })
-  ]);
-
-  await prisma.rolePermission.createMany({
-    data: [
-      { roleId: adminRole.id, permissionId: permissions[0].id },
-      { roleId: adminRole.id, permissionId: permissions[1].id },
-      { roleId: adminRole.id, permissionId: permissions[2].id },
-      { roleId: adminRole.id, permissionId: permissions[3].id },
-      { roleId: adminRole.id, permissionId: permissions[4].id },
-      { roleId: adminRole.id, permissionId: permissions[5].id },
-      { roleId: userRole.id, permissionId: permissions[0].id },
-      { roleId: userRole.id, permissionId: permissions[1].id },
-      { roleId: userRole.id, permissionId: permissions[4].id },
-      { roleId: userRole.id, permissionId: permissions[5].id }
-    ]
-  });
-
-  await prisma.userRole.create({ data: { userId: user.id, roleId: adminRole.id } });
-
-  for (let i = 0; i < initialTrades.length; i += 1) {
-    const trade = initialTrades[i];
-    const pnl = calculatePnL(trade.entry, trade.exit, trade.direction);
-    const pnlPercent = calculatePnLPercent(pnl, trade.entry);
-    const created = await prisma.trade.create({
-      data: {
-        userId: user.id,
-        asset: trade.asset,
-        entry: trade.entry,
-        exit: trade.exit,
-        pnl: Math.round(pnl * 100) / 100,
-        pnlPercent: Math.round(pnlPercent * 100) / 100,
-        direction: trade.direction,
-        status: trade.status,
-        startDate: new Date(trade.startDate),
-        endDate: new Date(trade.endDate),
-        review: trade.review,
-        pips: trade.pips,
-        duration: calculateDuration(new Date(trade.startDate), new Date(trade.endDate))
-      }
-    });
-
-    if (initialNotes[i] && initialNotes[i].tradeIndex === i) {
-      await prisma.note.create({
-        data: {
-          tradeId: created.id,
-          content: initialNotes[i].content
-        }
-      });
-    }
-  }
-}
-
-async function getAllTrades() {
-  return prisma.trade.findMany({ include: { notes: true } });
-}
-
 async function getNotesByTrade(tradeId, authUser = null) {
   if (!authUser) {
     throw new Error('Authentication required');
@@ -433,7 +310,7 @@ async function getTradeById(id, authUser = null) {
 
   const trade = await prisma.trade.findUnique({
     where: { id },
-    include: { notes: true }
+    include: { notes: { orderBy: { createdAt: 'asc' } }, images: { orderBy: { id: 'asc' } } }
   });
 
   if (!trade) {
@@ -445,6 +322,31 @@ async function getTradeById(id, authUser = null) {
   }
 
   return formatTrade(trade, trade.notes);
+}
+
+// Every trade the user owns (without image payloads) - used for full-book stats,
+// analytics and client-side search/filter/sort.
+async function getAllTradesForUser(authUser = null) {
+  if (!authUser) {
+    throw new Error('Authentication required');
+  }
+  const trades = await prisma.trade.findMany({
+    where: { userId: authUser.id },
+    include: { _count: { select: { notes: true, images: true } } },
+    orderBy: { startDate: 'desc' },
+    take: 10000
+  });
+  return trades.map((trade) => formatTrade(trade));
+}
+
+async function replaceTradeImages(tx, tradeId, images) {
+  if (!Array.isArray(images)) return; // undefined/null = leave untouched
+  await tx.tradeImage.deleteMany({ where: { tradeId } });
+  if (images.length) {
+    await tx.tradeImage.createMany({
+      data: images.map((img) => ({ tradeId, url: img.url, timeframe: img.timeframe || '1H' }))
+    });
+  }
 }
 
 async function getTradesPage({ page = 1, limit = 10, status, direction, asset, authUser = null }) {
@@ -556,22 +458,18 @@ async function createTrade(value, authUser = null) {
   const pnl = calculatePnL(validated.entry, validated.exit, validated.direction);
   const pnlPercent = calculatePnLPercent(pnl, validated.entry);
 
-  const createdTrade = await prisma.trade.create({
-    data: {
-      userId: authUser.id,
-      asset: validated.asset,
-      entry: validated.entry,
-      exit: validated.exit,
-      pnl: Math.round(pnl * 100) / 100,
-      pnlPercent: Math.round(pnlPercent * 100) / 100,
-      direction: validated.direction,
-      status: validated.status,
-      startDate: new Date(validated.startDate),
-      endDate: new Date(validated.endDate),
-      review: validated.review,
-      pips: validated.pips,
-      duration: calculateDuration(new Date(validated.startDate), new Date(validated.endDate))
-    }
+  const createdTrade = await prisma.$transaction(async (tx) => {
+    const trade = await tx.trade.create({
+      data: {
+        userId: authUser.id,
+        ...tradeData(validated),
+        pnl: roundPrice(pnl),
+        pnlPercent: Math.round(pnlPercent * 100) / 100,
+        duration: calculateDuration(new Date(validated.startDate), new Date(validated.endDate))
+      }
+    });
+    await replaceTradeImages(tx, trade.id, validated.images);
+    return tx.trade.findUnique({ where: { id: trade.id }, include: { images: true, _count: { select: { notes: true } } } });
   });
 
   await recordAudit({
@@ -582,7 +480,7 @@ async function createTrade(value, authUser = null) {
     details: `Trade ${createdTrade.id} created by user ${authUser.email}`
   });
 
-  return formatTrade(createdTrade, []);
+  return formatTrade(createdTrade);
 }
 
 async function updateTrade(id, value, authUser = null) {
@@ -611,22 +509,18 @@ async function updateTrade(id, value, authUser = null) {
   const pnlPercent = calculatePnLPercent(pnl, validated.entry);
 
   try {
-    const updatedTrade = await prisma.trade.update({
-      where: { id },
-      data: {
-        asset: validated.asset,
-        entry: validated.entry,
-        exit: validated.exit,
-        pnl: Math.round(pnl * 100) / 100,
-        pnlPercent: Math.round(pnlPercent * 100) / 100,
-        direction: validated.direction,
-        status: validated.status,
-        startDate: new Date(validated.startDate),
-        endDate: new Date(validated.endDate),
-        review: validated.review,
-        pips: validated.pips,
-        duration: calculateDuration(new Date(validated.startDate), new Date(validated.endDate))
-      }
+    const updatedTrade = await prisma.$transaction(async (tx) => {
+      await tx.trade.update({
+        where: { id },
+        data: {
+          ...tradeData(validated),
+          pnl: roundPrice(pnl),
+          pnlPercent: Math.round(pnlPercent * 100) / 100,
+          duration: calculateDuration(new Date(validated.startDate), new Date(validated.endDate))
+        }
+      });
+      await replaceTradeImages(tx, id, validated.images);
+      return tx.trade.findUnique({ where: { id }, include: { images: true, _count: { select: { notes: true } } } });
     });
 
     await recordAudit({
@@ -637,7 +531,7 @@ async function updateTrade(id, value, authUser = null) {
       details: `Trade ${updatedTrade.id} updated by user ${authUser.email}`
     });
 
-    return formatTrade(updatedTrade, []);
+    return formatTrade(updatedTrade);
   } catch (error) {
     if (error.code === 'P2025') {
       throw new Error('Trade not found');
@@ -685,11 +579,6 @@ async function createNote(tradeId, content, authUser = null) {
   if (!authUser) {
     throw new Error('Authentication required');
   }
-  // DISABLED
-  // if (!auth.hasPermission(authUser, 'chat:send')) {
-  //   throw new Error('Permission denied');
-  // }
-
   const trade = await prisma.trade.findUnique({ where: { id: tradeId } });
   if (!trade) {
     throw new Error('Trade not found');
@@ -713,7 +602,7 @@ async function createNote(tradeId, content, authUser = null) {
     details: `Note ${note.id} created for trade ${tradeId} by ${authUser.email}`
   });
 
-  return note;
+  return formatNote(note);
 }
 
 async function updateNote(id, content, authUser = null) {
@@ -750,7 +639,7 @@ async function updateNote(id, content, authUser = null) {
       details: `Note ${id} updated by ${authUser.email}`
     });
 
-    return updatedNote;
+    return formatNote(updatedNote);
   } catch (error) {
     if (error.code === 'P2025') {
       throw new Error('Note not found');
@@ -794,683 +683,19 @@ async function deleteNote(id, authUser = null) {
   }
 }
 
-async function createUser(value) {
-  const { error, value: validated } = userSchema.validate(value);
-  if (error) {
-    throw error;
-  }
-
-  try {
-    const hashedPassword = auth.hashPassword(validated.password);
-    const userData = {
-      email: validated.email,
-      password: hashedPassword
-    };
-    if (validated.username) {
-      userData.username = validated.username;
-    }
-    const user = await prisma.user.create({
-      data: userData,
-      include: { profile: true }
-    });
-
-    // Assign role: admin for specific email, otherwise trader
-    const isAdminEmail = email === 'caataaaa.w@gmail.com';
-    const role = await prisma.role.findUnique({ where: { name: isAdminEmail ? 'admin' : 'trader' } });
-    if (role) {
-      await prisma.userRole.create({ data: { userId: user.id, roleId: role.id } });
-    }
-
-    await recordAudit({
-      userId: user.id,
-      action: 'user:create',
-      resource: 'User',
-      status: 'success',
-      details: `New user created: ${user.email}`
-    });
-
-    return {
-      id: user.id,
-      email: user.email,
-      username: user.username,
-      createdAt: user.createdAt.toISOString(),
-      profile: user.profile ? {
-        id: user.profile.id,
-        displayName: user.profile.displayName,
-        pipValue: user.profile.pipValue,
-        theme: user.profile.theme
-      } : null
-    };
-  } catch (error) {
-    if (error.code === 'P2002') {
-      throw new Error('Email already exists');
-    }
-    throw error;
-  }
-}
-
-async function getUserById(id) {
-  const user = await prisma.user.findUnique({
-    where: { id },
-    include: {
-      profile: true,
-      trades: { include: { notes: true } },
-      userRoles: {
-        include: {
-          role: {
-            include: {
-              permissions: {
-                include: { permission: true }
-              }
-            }
-          }
-        }
-      }
-    }
-  });
-
-  if (!user) {
-    return null;
-  }
-
-  const roles = user.userRoles.map((userRole) => ({
-    id: userRole.role.id,
-    name: userRole.role.name,
-    description: userRole.role.description
-  }));
-
-  const permissions = Array.from(new Set(
-    user.userRoles.flatMap((userRole) =>
-      userRole.role.permissions.map((rolePermission) => rolePermission.permission.name)
-    )
-  ));
-
-  return {
-    id: user.id,
-    email: user.email,
-    createdAt: user.createdAt.toISOString(),
-    roles,
-    permissions,
-    profile: user.profile ? {
-      id: user.profile.id,
-      displayName: user.profile.displayName,
-      pipValue: user.profile.pipValue,
-      theme: user.profile.theme
-    } : null,
-    trades: user.trades.map(trade => formatTrade(trade, trade.notes))
-  };
-}
-
-async function getRoles() {
-  return prisma.role.findMany({ include: { permissions: { include: { permission: true } } } });
-}
-
-async function getPermissions() {
-  return prisma.permission.findMany();
-}
-
-async function createRole(value) {
-  const { error, value: validated } = roleSchema.validate(value);
-  if (error) {
-    throw error;
-  }
-
-  return prisma.role.create({ data: validated });
-}
-
-async function createPermission(value) {
-  const { error, value: validated } = permissionSchema.validate(value);
-  if (error) {
-    throw error;
-  }
-
-  return prisma.permission.create({ data: validated });
-}
-
-async function assignRoleToUser(userId, roleId) {
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  const role = await prisma.role.findUnique({ where: { id: roleId } });
-  if (!user || !role) {
-    throw new Error('User or role not found');
-  }
-
-  return prisma.userRole.upsert({
-    where: { userId_roleId: { userId, roleId } },
-    update: {},
-    create: { userId, roleId }
-  });
-}
-
-async function assignPermissionToRole(roleId, permissionId) {
-  const role = await prisma.role.findUnique({ where: { id: roleId } });
-  const permission = await prisma.permission.findUnique({ where: { id: permissionId } });
-  if (!role || !permission) {
-    throw new Error('Role or permission not found');
-  }
-
-  return prisma.rolePermission.upsert({
-    where: { roleId_permissionId: { roleId, permissionId } },
-    update: {},
-    create: { roleId, permissionId }
-  });
-}
-
-async function loginUser({ email, username, password }) {
-  // Find user by email or username
-  let user;
-  if (email) {
-    user = await prisma.user.findUnique({
-      where: { email },
-      include: {
-        profile: true,
-        userRoles: {
-          include: {
-            role: {
-              include: {
-                permissions: { include: { permission: true } }
-              }
-            }
-          }
-        }
-      }
-    });
-  } else if (username) {
-    user = await prisma.user.findUnique({
-      where: { username },
-      include: {
-        profile: true,
-        userRoles: {
-          include: {
-            role: {
-              include: {
-                permissions: { include: { permission: true } }
-              }
-            }
-          }
-        }
-      }
-    });
-  }
-
-  const failedLogin = async () => {
-    await recordAudit({
-      userId: user?.id || null,
-      action: 'user:login',
-      resource: 'User',
-      status: 'failed',
-      details: `Failed login attempt for ${email}`
-    });
-  };
-
-  if (!user || !auth.verifyPassword(password, user.password)) {
-    await failedLogin();
-    return null;
-  }
-
-  const roles = user.userRoles.map((userRole) => ({
-    id: userRole.role.id,
-    name: userRole.role.name,
-    description: userRole.role.description
-  }));
-
-  const permissions = Array.from(new Set(
-    user.userRoles.flatMap((userRole) =>
-      userRole.role.permissions.map((rolePermission) => rolePermission.permission.name)
-    )
-  ));
-
-  const payload = {
-    id: user.id,
-    email: user.email,
-    username: user.username,
-    roles,
-    permissions
-  };
-  const token = auth.createToken(payload);
-
-  const loginIdentifier = email || username;
-  await recordAudit({
-    userId: user.id,
-    action: 'user:login',
-    resource: 'User',
-    status: 'success',
-    details: `User logged in: ${loginIdentifier}`
-  });
-
-  return {
-    id: user.id,
-    email: user.email,
-    username: user.username,
-    token,
-    roles,
-    permissions,
-    profile: user.profile ? {
-      id: user.profile.id,
-      displayName: user.profile.displayName,
-      pipValue: user.profile.pipValue,
-      theme: user.profile.theme
-    } : null,
-    createdAt: user.createdAt.toISOString()
-  };
-}
-
-async function updateUserProfile(userId, value) {
-  const { error, value: validated } = profileSchema.validate(value);
-  if (error) {
-    throw error;
-  }
-
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (!user) {
-    throw new Error('User not found');
-  }
-
-  const profile = await prisma.profile.upsert({
-    where: { userId },
-    update: {
-      displayName: validated.displayName,
-      pipValue: validated.pipValue,
-      theme: validated.theme
-    },
-    create: {
-      userId,
-      displayName: validated.displayName,
-      pipValue: validated.pipValue,
-      theme: validated.theme
-    }
-  });
-
-  return {
-    id: profile.id,
-    displayName: profile.displayName,
-    pipValue: profile.pipValue,
-    theme: profile.theme
-  };
-}
-
 async function disconnect() {
   await prisma.$disconnect();
 }
 
-// Routes
-// GET /api/trades/stats/summary - Get trading statistics
-router.get('/stats/summary', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    res.json(await getStats(authenticatedUser));
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// GET /api/trades - Get all trades with pagination and optional filtering
-router.get('/', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const { page = 1, limit = 10, status, direction, asset } = req.query;
-    const pageNum = parseInt(page, 10);
-    const limitNum = parseInt(limit, 10);
-
-    if (pageNum < 1 || limitNum < 1 || limitNum > 100) {
-      return res.status(400).json({ error: 'Invalid pagination parameters' });
-    }
-
-    const pageData = await getTradesPage({ page: pageNum, limit: limitNum, status, direction, asset, authUser: authenticatedUser });
-    res.json(pageData);
-  } catch (error) {
-    if (error.message === 'Authentication required') {
-      return res.status(401).json({ error: error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// GET /api/trades/:id - Get single trade
-router.get('/:id', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const id = parseInt(req.params.id, 10);
-    const trade = await getTradeById(id, authenticatedUser);
-
-    if (!trade) {
-      return res.status(404).json({ error: 'Trade not found' });
-    }
-
-    res.json(trade);
-  } catch (error) {
-    if (error.message === 'Trade access denied') {
-      return res.status(403).json({ error: 'Trade access denied' });
-    }
-    if (error.message === 'Authentication required') {
-      return res.status(401).json({ error: error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// POST /api/trades - Create new trade
-router.post('/', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const newTrade = await createTrade(req.body, authenticatedUser);
-    res.status(201).json(newTrade);
-  } catch (error) {
-    if (error.message === 'Permission denied') {
-      return res.status(403).json({ error: 'Permission denied' });
-    }
-    if (error.isJoi || error.name === 'ValidationError') {
-      return res.status(400).json({ error: error.details?.[0]?.message || error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// PUT /api/trades/:id - Update trade
-router.put('/:id', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const id = parseInt(req.params.id, 10);
-    const updatedTrade = await updateTrade(id, req.body, authenticatedUser);
-    res.json(updatedTrade);
-  } catch (error) {
-    if (error.message === 'Trade not found') {
-      return res.status(404).json({ error: 'Trade not found' });
-    }
-    if (error.message === 'Trade access denied' || error.message === 'Permission denied') {
-      return res.status(403).json({ error: error.message });
-    }
-    if (error.isJoi || error.name === 'ValidationError') {
-      return res.status(400).json({ error: error.details?.[0]?.message || error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// DELETE /api/trades/:id - Delete trade
-router.delete('/:id', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const id = parseInt(req.params.id, 10);
-    await deleteTrade(id, authenticatedUser);
-    res.status(204).send();
-  } catch (error) {
-    if (error.message === 'Trade not found') {
-      return res.status(404).json({ error: 'Trade not found' });
-    }
-    if (error.message === 'Trade access denied' || error.message === 'Permission denied') {
-      return res.status(403).json({ error: error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// User routes
-// POST /api/users - Create new user
-router.post('/users', async (req, res) => {
-  try {
-    const newUser = await createUser(req.body);
-    res.status(201).json(newUser);
-  } catch (error) {
-    if (error.message === 'Email already exists') {
-      return res.status(409).json({ error: 'Email already exists' });
-    }
-    if (error.isJoi || error.name === 'ValidationError') {
-      return res.status(400).json({ error: error.details?.[0]?.message || error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// GET /api/users/:id - Get user by ID
-router.get('/users/:id', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const id = parseInt(req.params.id, 10);
-    if (!auth.isAdmin(authenticatedUser) && authenticatedUser.id !== id) {
-      return res.status(403).json({ error: 'Permission denied' });
-    }
-
-    const user = await getUserById(id);
-
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    res.json(user);
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// PUT /api/users/:id/profile - Update user profile
-router.put('/users/:id/profile', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const userId = parseInt(req.params.id, 10);
-    if (!auth.isAdmin(authenticatedUser) && authenticatedUser.id !== userId) {
-      return res.status(403).json({ error: 'Permission denied' });
-    }
-
-    const updatedProfile = await updateUserProfile(userId, req.body);
-    res.json(updatedProfile);
-  } catch (error) {
-    if (error.message === 'User not found') {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    if (error.isJoi || error.name === 'ValidationError') {
-      return res.status(400).json({ error: error.details?.[0]?.message || error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.post('/users/login', authRateLimit, async (req, res) => {
-  try {
-    const { email, username, password } = req.body;
-    if ((!email && !username) || !password) {
-      return res.status(400).json({ error: 'Email/username and password are required' });
-    }
-    const user = await loginUser({ email, username, password });
-    if (!user) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-    res.json(user);
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// POST /api/trades/users/register - Register a new user
-router.post('/users/register', authRateLimit, async (req, res) => {
-  try {
-    const { email, username, password, displayName } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required' });
-    }
-
-    // Validate email format
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
-      return res.status(400).json({ error: 'Invalid email format' });
-    }
-
-    // Validate username if provided
-    if (username) {
-      if (username.length < 3 || username.length > 30) {
-        return res.status(400).json({ error: 'Username must be 3-30 characters' });
-      }
-      if (!/^[a-zA-Z0-9]+$/.test(username)) {
-        return res.status(400).json({ error: 'Username must be alphanumeric' });
-      }
-    }
-
-    // Validate password strength
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters long' });
-    }
-    if (!/[A-Z]/.test(password)) {
-      return res.status(400).json({ error: 'Password must contain at least one uppercase letter' });
-    }
-    if (!/[a-z]/.test(password)) {
-      return res.status(400).json({ error: 'Password must contain at least one lowercase letter' });
-    }
-    if (!/[0-9]/.test(password)) {
-      return res.status(400).json({ error: 'Password must contain at least one number' });
-    }
-
-    const userData = { email, password };
-    if (username) {
-      userData.username = username;
-    }
-    const newUser = await createUser(userData);
-
-    // Create profile if displayName provided
-    if (displayName) {
-      await updateUserProfile(newUser.id, { displayName, pipValue: 1.0, theme: 'dark' });
-    }
-
-    // Return user with token by logging them in
-    const userWithToken = await loginUser({ email, password });
-
-    res.status(201).json(userWithToken);
-  } catch (error) {
-    if (error.message === 'Email already exists' || error.code === 'P2002') {
-      return res.status(409).json({ error: 'Email or username already exists' });
-    }
-    if (error.isJoi || error.name === 'ValidationError') {
-      return res.status(400).json({ error: error.details?.[0]?.message || error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.get('/roles', async (req, res) => {
-  try {
-    const roles = await getRoles();
-    res.json(roles.map((role) => ({
-      id: role.id,
-      name: role.name,
-      description: role.description,
-      permissions: role.permissions.map((item) => ({
-        id: item.permission.id,
-        name: item.permission.name,
-        description: item.permission.description
-      }))
-    })));
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.post('/roles', async (req, res) => {
-  try {
-    const role = await createRole(req.body);
-    res.status(201).json(role);
-  } catch (error) {
-    if (error.isJoi || error.name === 'ValidationError') {
-      return res.status(400).json({ error: error.details?.[0]?.message || error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.post('/permissions', async (req, res) => {
-  try {
-    const permission = await createPermission(req.body);
-    res.status(201).json(permission);
-  } catch (error) {
-    if (error.isJoi || error.name === 'ValidationError') {
-      return res.status(400).json({ error: error.details?.[0]?.message || error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.post('/users/:id/roles', async (req, res) => {
-  try {
-    const userId = parseInt(req.params.id, 10);
-    const { roleId } = req.body;
-    if (!roleId) {
-      return res.status(400).json({ error: 'roleId is required' });
-    }
-    const assigned = await assignRoleToUser(userId, roleId);
-    res.json(assigned);
-  } catch (error) {
-    if (error.message === 'User or role not found') {
-      return res.status(404).json({ error: error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.post('/roles/:id/permissions', async (req, res) => {
-  try {
-    const roleId = parseInt(req.params.id, 10);
-    const { permissionId } = req.body;
-    if (!permissionId) {
-      return res.status(400).json({ error: 'permissionId is required' });
-    }
-    const assigned = await assignPermissionToRole(roleId, permissionId);
-    res.json(assigned);
-  } catch (error) {
-    if (error.message === 'Role or permission not found') {
-      return res.status(404).json({ error: error.message });
-    }
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.get('/permissions', async (req, res) => {
-  try {
-    const permissions = await getPermissions();
-    res.json(permissions);
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
 router.get('/audit/overview', async (req, res) => {
   try {
-    const authenticatedUser = auth.authenticateRequest(req);
+    const authenticatedUser = (await auth.authenticateRequest(req))?.user;
     if (!authenticatedUser) {
       return res.status(401).json({ error: 'Authentication required' });
     }
-    // DISABLED
-    // if (!auth.isAdmin(authenticatedUser)) {
-    //   return res.status(403).json({ error: 'Permission denied' });
-    // }
+    if (!auth.isAdmin(authenticatedUser)) {
+      return res.status(403).json({ error: 'Permission denied' });
+    }
 
     const limit = Math.min(parseInt(req.query.limit, 10) || 200, 250);
     const logs = await getAuditLogs(limit);
@@ -1486,34 +711,6 @@ router.get('/audit/overview', async (req, res) => {
   }
 });
 
-router.get('/chat/messages', async (req, res) => {
-  try {
-    const messages = await getChatMessages({ limit: 100 });
-    res.json(messages);
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.post('/chat/messages', async (req, res) => {
-  try {
-    const { sender, text, room } = req.body;
-    if (!sender || !text) {
-      return res.status(400).json({ error: 'sender and text are required' });
-    }
-    const message = await addChatMessage({ sender, text, room });
-    broadcast({ type: 'chat.message', message, timestamp: new Date().toISOString() });
-    res.status(201).json(message);
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// Fake trade generation support
-let generatorInterval = null;
-let generatorActive = false;
-
-const ASSETS = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'ADA/USDT', 'XRP/USDT', 'DOT/USDT'];
 const DIRECTIONS = ['long', 'short'];
 const REVIEW_SNIPPETS = [
   'Strong bullish momentum confirmed on 4H chart.',
@@ -1528,145 +725,8 @@ const REVIEW_SNIPPETS = [
   'Weak volume at breakout caused poor follow-through.'
 ];
 
-function randomElement(array) {
-  return array[Math.floor(Math.random() * array.length)];
-}
-
-function randomFloat(min, max, precision = 0.01) {
-  const value = Math.random() * (max - min) + min;
-  return Number(value.toFixed(2));
-}
-
-function randomInt(min, max) {
-  return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
-function randomRecentDate(days = 10) {
-  const now = new Date();
-  const pastTime = now.getTime() - randomInt(0, days * 24 * 60 * 60 * 1000);
-  const date = new Date(pastTime);
-  return date.toISOString().slice(0, 16);
-}
-
-async function startFakeTradeGenerator(userId = 1, intervalMs = 5000, batchSize = 2) {
-  if (generatorActive) {
-    return false;
-  }
-
-  generatorActive = true;
-  console.log('Generator started');
-  generatorInterval = setInterval(async () => {
-    console.log('Generator tick - creating trades...');
-    const addedTrades = [];
-    for (let i = 0; i < batchSize; i += 1) {
-      const asset = randomElement(ASSETS);
-      const direction = randomElement(DIRECTIONS);
-      const entry = randomFloat(10, 65000);
-      const status = randomElement(['winner', 'loser', 'breakeven']);
-      let exit;
-      if (status === 'breakeven') {
-        exit = entry;
-      } else if (status === 'winner') {
-        const move = randomFloat(0.5, 1200);
-        exit = direction === 'long' ? Number((entry + move).toFixed(2)) : Number(Math.max(0.01, entry - move).toFixed(2));
-      } else { // loser
-        const move = randomFloat(0.5, 1200);
-        exit = direction === 'long' ? Number(Math.max(0.01, entry - move).toFixed(2)) : Number((entry + move).toFixed(2));
-      }
-      const startDate = randomRecentDate(10);
-      const endDate = new Date(new Date(startDate).getTime() + randomInt(1, 48) * 60 * 60 * 1000).toISOString().slice(0, 16);
-      const pnl = calculatePnL(entry, exit, direction);
-      const review = randomElement(REVIEW_SNIPPETS);
-
-      try {
-        // Create trade directly with Prisma (bypass auth checks)
-        const newTrade = await prisma.trade.create({
-          data: {
-            userId: userId, // Use the authenticated user's ID
-            asset,
-            entry,
-            exit,
-            pnl: Math.round(pnl * 100) / 100,
-            pnlPercent: Math.round((pnl / entry) * 10000) / 100,
-            direction,
-            status,
-            startDate: new Date(startDate),
-            endDate: new Date(endDate),
-            review,
-            pips: Math.round(pnl),
-            duration: calculateDuration(new Date(startDate), new Date(endDate))
-          }
-        });
-        addedTrades.push(newTrade);
-      } catch (err) {
-        console.error('Failed to create trade:', err.message);
-      }
-    }
-
-    console.log('Broadcasting', addedTrades.length, 'trades');
-    broadcast({ type: 'trades.batchAdded', trades: addedTrades, timestamp: new Date().toISOString() });
-  }, intervalMs);
-
-  return true;
-}
-
-function stopFakeTradeGenerator() {
-  if (!generatorActive) {
-    return false;
-  }
-
-  clearInterval(generatorInterval);
-  generatorInterval = null;
-  generatorActive = false;
-  return true;
-}
-
-router.post('/generator/start', async (req, res) => {
-  try {
-    const authenticatedUser = auth.authenticateRequest(req);
-    if (!authenticatedUser) {
-      return res.status(401).json({ error: 'Authentication required' });
-    }
-    const { force } = req.body;
-    // If force is true, stop any existing generator first
-    if (force && generatorActive) {
-      stopFakeTradeGenerator();
-    }
-    const started = await startFakeTradeGenerator(authenticatedUser.id);
-    if (!started) {
-      return res.status(409).json({ error: 'Generator already running' });
-    }
-    res.status(201).json({ status: 'started' });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to start generator' });
-  }
-});
-
-router.post('/generator/stop', (req, res) => {
-  try {
-    const stopped = stopFakeTradeGenerator();
-    if (!stopped) {
-      return res.status(409).json({ error: 'Generator not running' });
-    }
-    res.json({ status: 'stopped' });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to stop generator' });
-  }
-});
-
-router.post('/reset', async (req, res) => {
-  try {
-    await resetTrades();
-    res.json({ status: 'reset' });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to reset trades' });
-  }
-});
-
 module.exports = {
   router,
-  resetTrades,
-  getAllTrades,
   getStats,
   getTradeById,
   getTradesPage,
@@ -1679,7 +739,218 @@ module.exports = {
   updateNote,
   deleteNote,
   disconnect,
-  requireAuth,
-  requireAdmin,
   authRateLimit
 };
+// Partial profile update for the signed-in user (only the provided fields change).
+const profilePatchSchema = Joi.object({
+  displayName: Joi.string().trim().min(1).max(50),
+  pipValue: Joi.number().positive().max(100000),
+  theme: Joi.string().valid('dark', 'light'),
+  startingBalance: Joi.number().min(0).max(1e12).allow(null),
+  dailyLossLimit: Joi.number().positive().max(1e12).allow(null),
+  maxTradesPerDay: Joi.number().integer().min(1).max(500).allow(null),
+  monthlyTarget: Joi.number().positive().max(1e12).allow(null),
+  maxRiskPct: Joi.number().min(0.01).max(100).allow(null)
+}).min(1);
+
+const PROFILE_FIELDS = ['displayName', 'pipValue', 'theme', 'startingBalance', 'dailyLossLimit', 'maxTradesPerDay', 'monthlyTarget', 'maxRiskPct'];
+const pickProfile = (p) => Object.fromEntries(PROFILE_FIELDS.map((k) => [k, p[k] ?? null]));
+
+async function updateOwnProfile(authUser, patch) {
+  if (!authUser) {
+    throw new Error('Authentication required');
+  }
+  const { error, value } = profilePatchSchema.validate(patch || {}, { stripUnknown: true });
+  if (error) {
+    throw new Error(error.details[0].message);
+  }
+  const profile = await prisma.profile.upsert({
+    where: { userId: authUser.id },
+    update: value,
+    create: { userId: authUser.id, displayName: 'Anon Trader', pipValue: 1, theme: 'dark', ...value }
+  });
+  return pickProfile(profile);
+}
+
+async function getOwnProfile(authUser) {
+  if (!authUser) {
+    throw new Error('Authentication required');
+  }
+  const profile = await prisma.profile.findUnique({ where: { userId: authUser.id } });
+  return profile
+    ? pickProfile(profile)
+    : pickProfile({ displayName: authUser.username || authUser.email.split('@')[0], pipValue: 1, theme: 'dark' });
+}
+
+module.exports.getAllTradesForUser = getAllTradesForUser;
+module.exports.updateOwnProfile = updateOwnProfile;
+module.exports.getOwnProfile = getOwnProfile;
+
+// GraphQL String fields must be ISO strings (raw Date objects serialize as epoch numbers)
+function formatNote(note) {
+  return {
+    id: note.id,
+    tradeId: note.tradeId,
+    content: note.content,
+    createdAt: note.createdAt.toISOString(),
+    updatedAt: note.updatedAt.toISOString()
+  };
+}
+
+// Per-unit price differences must keep their precision: forex moves like 0.0042 would
+// round to 0.00 at cent precision and wipe out the trade's P&L.
+function roundPrice(value) {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+// ==================== IMPORT ====================
+
+const MAX_IMPORT = 2000;
+
+// Bulk-create trades (e.g. from a CSV). Invalid rows are reported, valid rows are imported.
+async function importTrades(inputs, authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('Nothing to import');
+  if (inputs.length > MAX_IMPORT) throw new Error(`You can import at most ${MAX_IMPORT} trades at once`);
+
+  const errors = [];
+  const rows = [];
+  inputs.forEach((input, index) => {
+    const { error, value } = tradeSchema.validate({ ...input, images: undefined });
+    if (error) {
+      errors.push({ row: index + 1, message: error.details[0].message });
+      return;
+    }
+    const pnl = calculatePnL(value.entry, value.exit, value.direction);
+    rows.push({
+      userId: authUser.id,
+      ...tradeData(value),
+      pnl: roundPrice(pnl),
+      pnlPercent: Math.round(calculatePnLPercent(pnl, value.entry) * 100) / 100,
+      duration: calculateDuration(new Date(value.startDate), new Date(value.endDate)),
+    });
+  });
+
+  for (let i = 0; i < rows.length; i += 200) {
+    await prisma.trade.createMany({ data: rows.slice(i, i + 200) });
+  }
+  if (rows.length) {
+    await recordAudit({ userId: authUser.id, action: 'trade:import', resource: 'Trade', status: 'success', details: `Imported ${rows.length} trades (${errors.length} rejected)` });
+  }
+  return { imported: rows.length, errors: errors.slice(0, 50), rejected: errors.length };
+}
+
+async function loadDemoTrades(authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  const { insertDemoData } = require('../lib/demoTrades');
+  const result = await insertDemoData(prisma, authUser.id);
+  return result.trades;
+}
+
+// ==================== PLAYBOOK ====================
+
+const playbookSchema = Joi.object({
+  id: Joi.alternatives(Joi.number().integer(), Joi.string()).allow(null),
+  name: Joi.string().trim().min(1).max(60).required(),
+  description: Joi.string().trim().max(1000).allow('', null),
+  rules: Joi.array().items(Joi.string().trim().min(1).max(200)).max(30).default([])
+});
+
+const formatSetup = (p) => ({
+  id: p.id,
+  name: p.name,
+  description: p.description,
+  rules: parseMistakes(p.rules),
+  createdAt: p.createdAt.toISOString(),
+  updatedAt: p.updatedAt.toISOString(),
+});
+
+async function listPlaybook(authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  const setups = await prisma.playbookSetup.findMany({ where: { userId: authUser.id }, orderBy: { name: 'asc' } });
+  return setups.map(formatSetup);
+}
+
+async function savePlaybookSetup(input, authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  const { error, value } = playbookSchema.validate(input);
+  if (error) throw new Error(error.details[0].message);
+  const data = { name: value.name, description: value.description || null, rules: JSON.stringify(value.rules) };
+  const id = value.id ? parseInt(value.id, 10) : null;
+
+  const clash = await prisma.playbookSetup.findUnique({ where: { userId_name: { userId: authUser.id, name: value.name } } });
+  if (clash && clash.id !== id) throw new Error(`You already have a setup called "${value.name}"`);
+
+  if (id) {
+    const existing = await prisma.playbookSetup.findUnique({ where: { id } });
+    if (!existing || existing.userId !== authUser.id) throw new Error('Setup not found');
+    // Keep trades pointing at the setup when it is renamed
+    if (existing.name !== value.name) {
+      await prisma.trade.updateMany({ where: { userId: authUser.id, setup: existing.name }, data: { setup: value.name } });
+    }
+    return formatSetup(await prisma.playbookSetup.update({ where: { id }, data }));
+  }
+  return formatSetup(await prisma.playbookSetup.create({ data: { ...data, userId: authUser.id } }));
+}
+
+async function deletePlaybookSetup(id, authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  const existing = await prisma.playbookSetup.findUnique({ where: { id } });
+  if (!existing || existing.userId !== authUser.id) throw new Error('Setup not found');
+  await prisma.playbookSetup.delete({ where: { id } });
+  return true;
+}
+
+// ==================== DAILY JOURNAL ====================
+
+const journalSchema = Joi.object({
+  date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
+  premarket: Joi.string().max(10000).allow('', null),
+  review: Joi.string().max(10000).allow('', null),
+  mood: Joi.number().integer().min(1).max(5).allow(null)
+});
+
+const formatJournal = (j) => ({
+  id: j.id,
+  date: j.date,
+  premarket: j.premarket,
+  review: j.review,
+  mood: j.mood,
+  updatedAt: j.updatedAt.toISOString(),
+});
+
+async function listJournal(authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  const entries = await prisma.journalEntry.findMany({ where: { userId: authUser.id }, orderBy: { date: 'desc' }, take: 1000 });
+  return entries.map(formatJournal);
+}
+
+async function saveJournalEntry(input, authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  const { error, value } = journalSchema.validate(input);
+  if (error) throw new Error(error.details[0].message);
+  const data = { premarket: value.premarket || null, review: value.review || null, mood: value.mood ?? null };
+  const entry = await prisma.journalEntry.upsert({
+    where: { userId_date: { userId: authUser.id, date: value.date } },
+    update: data,
+    create: { ...data, userId: authUser.id, date: value.date },
+  });
+  return formatJournal(entry);
+}
+
+async function deleteJournalEntry(date, authUser) {
+  if (!authUser) throw new Error('Authentication required');
+  await prisma.journalEntry.deleteMany({ where: { userId: authUser.id, date } });
+  return true;
+}
+
+Object.assign(module.exports, {
+  importTrades,
+  loadDemoTrades,
+  listPlaybook,
+  savePlaybookSetup,
+  deletePlaybookSetup,
+  listJournal,
+  saveJournalEntry,
+  deleteJournalEntry,
+});

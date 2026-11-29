@@ -13,6 +13,8 @@ model User {
   username        String?          @unique
   password        String
   emailVerified   Boolean          @default(false)
+  isActive        Boolean          @default(true)
+  lastLoginAt     DateTime?
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
   profile         Profile?
@@ -24,6 +26,9 @@ model User {
   twoFactorAuth   TwoFactorAuth?
   passwordResets  PasswordReset[]
   loginAttempts   LoginAttempt[]
+  playbookSetups     PlaybookSetup[]
+  journalEntries     JournalEntry[]
+  emailVerifications EmailVerification[]
 }
 
 model Profile {
@@ -33,6 +38,53 @@ model Profile {
   displayName  String  @default("Anon Trader")
   pipValue     Float   @default(1.0)
   theme        String  @default("dark")
+  // Account & risk rules
+  startingBalance Float?
+  dailyLossLimit  Float?
+  maxTradesPerDay Int?
+  monthlyTarget   Float?
+  maxRiskPct      Float?   // max % of balance risked per trade
+}
+
+// A setup in the trader's playbook, with the rules a valid trade must follow
+model PlaybookSetup {
+  id          Int      @id @default(autoincrement())
+  userId      Int
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  rules       String   @default("[]") // JSON array of strings
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([userId, name])
+}
+
+// Daily journal: pre-market plan + end-of-day review, independent of trades
+model JournalEntry {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date      String   // YYYY-MM-DD (the trader's local day)
+  premarket String?
+  review    String?
+  mood      Int?     // 1-5
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date])
+}
+
+model EmailVerification {
+  id        String    @id @default(uuid())
+  userId    Int
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String    // hashed
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
 }
 
 model Role {
@@ -98,9 +150,38 @@ model Trade {
   review     String?
   pips       Int?
   duration   String?
+  // Risk & execution
+  stopLoss     Float?
+  takeProfit   Float?
+  positionSize Float?
+  fees         Float?
+  // Context & psychology
+  setup        String?
+  session      String?
+  emotion      String?
+  confidence   Int?
+  mistakes     String?  // JSON array of strings
+  // Execution against the plan
+  actualPnl    Float?   // realised P&L in account currency (e.g. from a broker import); overrides the calculation
+  followedPlan Boolean?
+  rulesChecked String?  // JSON array of playbook rules that were met
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
   notes      Note[]
+  images     TradeImage[]
+
+  @@index([userId, startDate])
+}
+
+model TradeImage {
+  id        Int      @id @default(autoincrement())
+  tradeId   Int
+  trade     Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  url       String   // data URL (compressed client-side)
+  timeframe String   @default("1H")
+  createdAt DateTime @default(now())
+
+  @@index([tradeId])
 }
 
 model Note {
@@ -137,6 +218,7 @@ model RefreshToken {
   isRevoked Boolean  @default(false)
   createdAt DateTime @default(now())
   replacedBy String? // ID of new token when rotated
+  sessionId  String? // device session this token belongs to
 
   @@index([userId])
   @@index([token])

@@ -1,87 +1,72 @@
-import { render, screen, act } from '@testing-library/react';
-import { describe, it, expect, beforeEach } from 'vitest';
+// describe/it/expect/vi come from vitest globals (importing them explicitly breaks under this setup)
+import { renderHook, act } from '@testing-library/react';
 import { TradeProvider, useTrades } from './TradeContext';
 
-const DummyTerminal = () => {
-    const { trades, addTrade, editTrade, deleteTrade } = useTrades();
+const wrapper = ({ children }) => <TradeProvider>{children}</TradeProvider>;
 
-    return (
-        <div>
-            <div data-testid="trade-count">{trades.length}</div>
-            <div data-testid="first-trade-asset">{trades[0]?.asset}</div>
+const trade = (overrides = {}) => ({
+    asset: 'EUR/USD',
+    entry: 1.0842,
+    exit: 1.0884,
+    direction: 'long',
+    status: 'winner',
+    startDate: '2026-11-02T08:15:00.000Z',
+    endDate: '2026-11-02T11:20:00.000Z',
+    mistakes: [],
+    ...overrides,
+});
 
-            <button
-                data-testid="btn-add"
-                onClick={() => addTrade({ asset: "SOL/USDT", pnl: 500, status: "winner" })}
-            >
-                Add Trade
-            </button>
+beforeEach(() => {
+    window.localStorage.clear();
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    global.fetch = vi.fn(() => Promise.reject(new Error('offline')));
+});
 
-            <button
-                data-testid="btn-edit"
-                onClick={() => editTrade({ ...trades[0], asset: "BTC-EDITED" })}
-            >
-                Edit Trade
-            </button>
-
-            <button
-                data-testid="btn-delete"
-                onClick={() => deleteTrade(trades[0]?.id)}
-            >
-                Delete Trade
-            </button>
-        </div>
-    );
-};
-
-describe('TradeContext CRUD Operations', () => {
-
-    beforeEach(() => {
-        window.localStorage.clear();
-
-        render(
-            <TradeProvider>
-                <DummyTerminal />
-            </TradeProvider>
-        );
+describe('TradeContext (signed out / offline)', () => {
+    it('starts empty - no demo trades', () => {
+        const { result } = renderHook(() => useTrades(), { wrapper });
+        expect(result.current.trades).toEqual([]);
     });
 
-    it('READ: Should load the initial mock trades into RAM', () => {
-        // Expect the initial 2 trades to be loaded
-        expect(screen.getByTestId('trade-count').textContent).toBe('2');
-        expect(screen.getByTestId('first-trade-asset').textContent).toBe('BTC/USDT');
+    it('adds trades newest-first and queues them for sync', async () => {
+        const { result } = renderHook(() => useTrades(), { wrapper });
+        await act(async () => { await result.current.addTrade(trade({ asset: 'OLD', startDate: '2026-01-01T10:00:00.000Z', endDate: '2026-01-01T11:00:00.000Z' })); });
+        await act(async () => { await result.current.addTrade(trade({ asset: 'NEW' })); });
+        expect(result.current.trades.map((t) => t.asset)).toEqual(['NEW', 'OLD']);
+        expect(result.current.queuedOperations).toBe(2);
+        expect(String(result.current.trades[0].id)).toMatch(/^local-/);
     });
 
-    it('CREATE: Should add a new trade to the top of the array', () => {
-        act(() => {
-            screen.getByTestId('btn-add').click();
-        });
-
-        // The count should go from 2 to 3
-        expect(screen.getByTestId('trade-count').textContent).toBe('3');
-        // The newest trade should be SOL/USDT at the top
-        expect(screen.getByTestId('first-trade-asset').textContent).toBe('SOL/USDT');
+    it('edits fold into the pending create instead of queuing twice', async () => {
+        const { result } = renderHook(() => useTrades(), { wrapper });
+        let created;
+        await act(async () => { created = await result.current.addTrade(trade()); });
+        await act(async () => { await result.current.editTrade({ ...created, asset: 'GBP/USD' }); });
+        expect(result.current.trades[0].asset).toBe('GBP/USD');
+        expect(result.current.queuedOperations).toBe(1);
     });
 
-    it('UPDATE: Should edit an existing trade in RAM', () => {
-        act(() => {
-            screen.getByTestId('btn-edit').click();
-        });
-
-        // The asset name of the first trade should change
-        expect(screen.getByTestId('first-trade-asset').textContent).toBe('BTC-EDITED');
-        // The count should remain 2
-        expect(screen.getByTestId('trade-count').textContent).toBe('2');
+    it('deleting an unsynced trade removes it and its queued create', async () => {
+        const { result } = renderHook(() => useTrades(), { wrapper });
+        let created;
+        await act(async () => { created = await result.current.addTrade(trade()); });
+        await act(async () => { await result.current.deleteTrade(created.id); });
+        expect(result.current.trades).toHaveLength(0);
+        expect(result.current.queuedOperations).toBe(0);
     });
 
-    it('DELETE: Should remove a trade from RAM', () => {
-        act(() => {
-            screen.getByTestId('btn-delete').click();
-        });
+    it('keeps the cache across reloads', async () => {
+        const first = renderHook(() => useTrades(), { wrapper });
+        await act(async () => { await first.result.current.addTrade(trade({ asset: 'CACHED' })); });
+        first.unmount();
+        const second = renderHook(() => useTrades(), { wrapper });
+        expect(second.result.current.trades[0].asset).toBe('CACHED');
+    });
 
-        // The count should drop from 2 to 1
-        expect(screen.getByTestId('trade-count').textContent).toBe('1');
-        // The new first trade should now be ETH/USDT (since BTC was deleted)
-        expect(screen.getByTestId('first-trade-asset').textContent).toBe('ETH/USDT');
+    it('saves the guest profile locally', async () => {
+        const { result } = renderHook(() => useTrades(), { wrapper });
+        await act(async () => { await result.current.saveProfile({ pipValue: 10, startingBalance: 5000 }); });
+        expect(result.current.profile.pipValue).toBe(10);
+        expect(result.current.profile.startingBalance).toBe(5000);
     });
 });

@@ -7,13 +7,15 @@
     "start": "node index.js",
     "dev": "node index.js",
     "build": "npm run prisma:generate",
-    "test": "jest --runInBand --coverage",
+    "test": "jest --runInBand",
     "prisma:generate": "prisma generate",
     "prisma:migrate:dev": "prisma migrate dev --name init",
     "prisma:migrate:deploy": "prisma migrate deploy",
     "prisma:db:push": "prisma db push",
     "prisma:seed": "node prisma/seed.js",
-    "postinstall": "prisma generate"
+    "postinstall": "prisma generate",
+    "db:dev": "node scripts/dev-db.js",
+    "seed:demo": "node scripts/seed-demo-trades.js"
   },
   "prisma": {
     "seed": "node prisma/seed.js"
@@ -23,20 +25,31 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "@faker-js/faker": "^10.4.0",
     "@prisma/client": "^5.10.0",
     "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
     "express": "^5.2.1",
     "express-graphql": "^0.12.0",
     "graphql": "^16.8.0",
     "helmet": "^8.1.0",
     "jest": "^30.3.0",
     "joi": "^18.2.1",
-    "supertest": "^7.2.2",
-    "ws": "^8.20.0",
-    "lowdb": "^5.0.0"
+    "nodemailer": "^6.10.1",
+    "qrcode": "^1.5.4",
+    "supertest": "^7.2.2"
   },
   "devDependencies": {
     "prisma": "^5.10.0"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "setupFiles": [
+      "<rootDir>/__tests__/setup/env.js"
+    ],
+    "globalSetup": "<rootDir>/__tests__/setup/globalSetup.js",
+    "testMatch": [
+      "<rootDir>/__tests__/**/*.test.js"
+    ],
+    "testTimeout": 30000
   }
 }

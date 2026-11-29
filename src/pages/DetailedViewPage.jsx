@@ -1,215 +1,332 @@
-import { useNavigate, useParams } from "react-router";
-import { ArrowLeft, DollarSign, Image as ImageIcon } from "lucide-react";
-import { useState } from "react";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate, useParams, Link } from "react-router";
+import {
+    ArrowLeft, Image as ImageIcon, NotebookPen, Hash, Clock, ArrowRightLeft, CalendarDays, FileQuestion, Edit2, Trash2,
+    Shield, Brain, MessageSquareText, Send, Check, X, Loader2, Star, Maximize2,
+} from "lucide-react";
 import { useTrades } from "../context/TradeContext";
-import { getAdjustedPnl } from "../lib/tradeUtils";
+import { useConfirm, useToast } from "../components/feedback";
+import { TradeDialog } from "../components/TradeDialog";
+import { getAdjustedPnl, getRMultiple, formatMoney, formatR, labelOf, SESSIONS, EMOTIONS, TIMEFRAMES } from "../lib/tradeUtils";
+import { PageHeader, Panel, StatCard, StatusBadge, DirectionBadge, EmptyState, Spinner } from "../components/kit";
 
-const tradeRationale = {
-    strategy: "Breakout Trading",
-    entryReason: "Price broke above the previous resistance at $42,000 with significant volume increase. RSI was showing bullish momentum at 62, not yet overbought. MACD crossover confirmed the bullish signal.",
-    exitReason: "Target reached at psychological resistance of $45,000. Profit taking zone aligned with previous major resistance level. Risk-reward ratio of 3.2:1 was achieved.",
-    risk: "Stop loss was set at $41,800, representing 1.5% downside risk from entry.",
-    notes: "Market sentiment was positive due to favorable regulatory news. Bitcoin dominance was increasing, supporting the bullish thesis.",
-};
+function fmt(value) {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+}
+
+function DetailList({ rows }) {
+    return (
+        <dl className="divide-y divide-border">
+            {rows.map(({ icon: Icon, label, value }) => (
+                <div key={label} className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
+                    <dt className="flex items-center gap-2 text-sm text-muted-foreground">{Icon && <Icon className="h-3.5 w-3.5" />} {label}</dt>
+                    <dd className="text-right text-sm">{value}</dd>
+                </div>
+            ))}
+        </dl>
+    );
+}
+
+function Notes({ tradeId, initialNotes, disabled }) {
+    const { createNote, updateNote, deleteNote } = useTrades();
+    const confirm = useConfirm();
+    const { toast } = useToast();
+    const [notes, setNotes] = useState(initialNotes || []);
+    const [draft, setDraft] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [editing, setEditing] = useState(null); // { id, content }
+
+    useEffect(() => { setNotes(initialNotes || []); }, [initialNotes]);
+
+    const add = async (e) => {
+        e.preventDefault();
+        const content = draft.trim();
+        if (!content) return;
+        setBusy(true);
+        try {
+            const note = await createNote(tradeId, content);
+            setNotes((n) => [...n, note]);
+            setDraft("");
+        } catch (err) {
+            toast({ type: "error", title: "Couldn't add note", description: err.message });
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const saveEdit = async () => {
+        const content = editing.content.trim();
+        if (!content) return;
+        try {
+            const note = await updateNote(editing.id, content);
+            setNotes((n) => n.map((x) => (x.id === note.id ? note : x)));
+            setEditing(null);
+        } catch (err) {
+            toast({ type: "error", title: "Couldn't update note", description: err.message });
+        }
+    };
+
+    const remove = async (note) => {
+        if (!(await confirm({ title: "Delete this note?", confirmLabel: "Delete", danger: true }))) return;
+        try {
+            await deleteNote(note.id, tradeId);
+            setNotes((n) => n.filter((x) => x.id !== note.id));
+        } catch (err) {
+            toast({ type: "error", title: "Couldn't delete note", description: err.message });
+        }
+    };
+
+    if (disabled) {
+        return <p className="text-sm text-muted-foreground">Notes are available once this trade has synced to the server.</p>;
+    }
+
+    return (
+        <div className="space-y-4">
+            {notes.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No notes yet. Add follow-ups, lessons or things to watch next time.</p>
+            ) : (
+                <ol className="relative space-y-4 border-l border-border pl-5">
+                    {notes.map((note) => (
+                        <li key={note.id} className="group relative">
+                            <span className="absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full border-2 border-card bg-primary" />
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-subtle-foreground">
+                                <span>{fmt(note.createdAt)}{note.updatedAt !== note.createdAt ? " · edited" : ""}</span>
+                                {editing?.id !== note.id && (
+                                    <span className="flex gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                                        <button className="btn btn-ghost btn-icon !h-7 !w-7" onClick={() => setEditing({ id: note.id, content: note.content })} aria-label="Edit note"><Edit2 /></button>
+                                        <button className="btn btn-ghost btn-icon !h-7 !w-7 hover:!text-destructive" onClick={() => remove(note)} aria-label="Delete note"><Trash2 /></button>
+                                    </span>
+                                )}
+                            </div>
+                            {editing?.id === note.id ? (
+                                <div className="mt-1 space-y-2">
+                                    <textarea value={editing.content} onChange={(e) => setEditing({ ...editing, content: e.target.value })} className="field !h-auto min-h-[70px] py-2 text-sm" autoFocus />
+                                    <div className="flex gap-2">
+                                        <button className="btn btn-primary btn-sm" onClick={saveEdit}><Check /> Save</button>
+                                        <button className="btn btn-ghost btn-sm" onClick={() => setEditing(null)}><X /> Cancel</button>
+                                    </div>
+                                </div>
+                            ) : (
+                                <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed">{note.content}</p>
+                            )}
+                        </li>
+                    ))}
+                </ol>
+            )}
+            <form onSubmit={add} className="flex items-end gap-2">
+                <textarea value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Add a note…" rows={2}
+                    onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) add(e); }}
+                    className="field !h-auto min-h-[44px] flex-1 py-2.5 text-sm" aria-label="New note" />
+                <button type="submit" className="btn btn-primary btn-icon !h-11 !w-11" disabled={busy || !draft.trim()} aria-label="Add note">
+                    {busy ? <Loader2 className="animate-spin" /> : <Send />}
+                </button>
+            </form>
+        </div>
+    );
+}
 
 export function DetailedViewPage() {
     const { id } = useParams();
     const navigate = useNavigate();
-    const { getTrade, profile } = useTrades();
+    const confirm = useConfirm();
+    const { toast } = useToast();
+    const { getTrade, fetchTradeById, editTrade, deleteTrade, profile } = useTrades();
 
-    const trade = getTrade(id);
-    const adjustedPnl = trade ? getAdjustedPnl(trade, profile) : 0;
-    const [selectedTimeframe, setSelectedTimeframe] = useState(
-        trade?.images?.length > 0 ? trade.images[0].timeframe : "1H"
+    const listTrade = getTrade(id);
+    const [full, setFull] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [editOpen, setEditOpen] = useState(false);
+    const [lightbox, setLightbox] = useState(null);
+    const [timeframe, setTimeframe] = useState("all");
+
+    useEffect(() => {
+        let cancelled = false;
+        setLoading(true);
+        fetchTradeById(id)
+            .then((t) => { if (!cancelled) setFull(t); })
+            .catch(() => {})
+            .finally(() => { if (!cancelled) setLoading(false); });
+        return () => { cancelled = true; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [id]);
+
+    useEffect(() => {
+        if (!lightbox) return;
+        const onKey = (e) => { if (e.key === "Escape") setLightbox(null); };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [lightbox]);
+
+    const trade = useMemo(
+        () => (listTrade ? { ...full, ...listTrade, images: full?.images, notes: full?.notes } : full),
+        [listTrade, full]
     );
 
     if (!trade) {
-        return (
-            <div className="min-h-screen bg-background flex flex-col items-center justify-center text-foreground space-y-4">
-                <h1 className="text-2xl text-destructive">Trade details not found in RAM.</h1>
-                <button onClick={() => navigate("/terminal")} className="text-primary hover:underline flex items-center gap-2">
-                    <ArrowLeft className="w-4 h-4" /> Return to Terminal
-                </button>
+        return loading ? (
+            <div className="flex justify-center py-24"><Spinner /></div>
+        ) : (
+            <div className="panel">
+                <EmptyState icon={FileQuestion} title="Trade not found" description="This trade doesn't exist or you don't have access to it."
+                    action={<button onClick={() => navigate("/terminal")} className="btn btn-primary btn-sm"><ArrowLeft /> Back to terminal</button>} />
             </div>
         );
     }
 
-    const hasImages = trade.images && trade.images.length > 0;
-    const hasAnalysis = trade.timeframeAnalysis && trade.timeframeAnalysis.length > 0;
+    const isLocal = String(trade.id).startsWith("local-");
+    const pnl = getAdjustedPnl(trade, profile);
+    const r = getRMultiple(trade);
+    const tone = pnl > 0 ? "success" : pnl < 0 ? "danger" : "default";
+    const plannedRR = trade.stopLoss && trade.takeProfit ? Math.abs(trade.takeProfit - trade.entry) / Math.abs(trade.entry - trade.stopLoss) : null;
+    const images = trade.images || [];
+    const timeframes = TIMEFRAMES.filter((tf) => images.some((img) => img.timeframe === tf));
+    const shownImages = timeframe === "all" ? images : images.filter((img) => img.timeframe === timeframe);
+
+    const handleDelete = async () => {
+        const ok = await confirm({ title: `Delete ${trade.asset} trade?`, message: "This permanently removes the trade, its notes and screenshots.", confirmLabel: "Delete trade", danger: true });
+        if (!ok) return;
+        try {
+            await deleteTrade(trade.id);
+            toast({ type: "success", title: "Trade deleted" });
+            navigate("/terminal");
+        } catch (err) {
+            toast({ type: "error", title: "Couldn't delete trade", description: err.message });
+        }
+    };
+
+    const handleSave = async (data) => {
+        await editTrade(data);
+        setEditOpen(false);
+        toast({ type: "success", title: "Trade updated" });
+        fetchTradeById(trade.id).then(setFull).catch(() => {});
+    };
 
     return (
-        <div className="min-h-screen bg-background relative text-foreground">
-            {/* Background */}
-            <div className="absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.01)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.01)_1px,transparent_1px)] bg-[size:80px_80px]" />
+        <div>
+            <Link to="/terminal" className="btn btn-ghost btn-sm -ml-2 mb-4"><ArrowLeft /> Terminal</Link>
+            <PageHeader
+                eyebrow={<>Trade dossier · #{String(trade.id).padStart(6, "0")}</>}
+                title={<span className="flex flex-wrap items-center gap-3">{trade.asset} <DirectionBadge direction={trade.direction} /> <StatusBadge status={trade.status} /></span>}
+                description={trade.setup ? `Setup: ${trade.setup}` : "Full breakdown, review and chart analysis for this trade."}
+                actions={
+                    <>
+                        <button className="btn btn-secondary" onClick={() => setEditOpen(true)}><Edit2 /> Edit</button>
+                        <button className="btn btn-danger" onClick={handleDelete}><Trash2 /> Delete</button>
+                    </>
+                }
+            />
 
-            {/* Header */}
-            <div className="relative z-10 border-b border-border bg-background/80 backdrop-blur-xl">
-                <div className="max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
-                    <div className="flex items-center gap-3 sm:gap-6">
-                        <button
-                            onClick={() => navigate("/terminal")}
-                            className="text-foreground/50 hover:text-foreground transition-colors flex-shrink-0"
-                        >
-                            <ArrowLeft className="w-5 h-5" />
-                        </button>
-                        <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-2 sm:gap-3 mb-1 flex-wrap">
-                                <h1 className="text-2xl sm:text-3xl tracking-tight">Trade Dossier</h1>
-                                <div className={`px-2 sm:px-3 py-1 rounded-full text-xs tracking-wider uppercase border font-medium flex-shrink-0 ${
-                                    trade.status === "winner"
-                                        ? "bg-primary/10 text-primary border-primary/20"
-                                        : trade.status === "loser"
-                                            ? "bg-destructive/10 text-destructive border-destructive/20"
-                                            : "bg-accent/10 text-accent border-accent/20"
-                                }`}>
-                                    {trade.status}
-                                </div>
-                            </div>
-                            <p className="text-foreground/50 text-xs sm:text-sm">Comprehensive trade analysis & breakdown</p>
-                        </div>
-                    </div>
-                </div>
+            <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+                <StatCard accent label="P&L" tone={tone} value={formatMoney(pnl, { sign: true })} hint={`${trade.pnlPercent > 0 ? "+" : ""}${Number(trade.pnlPercent || 0).toFixed(2)}% price move${trade.fees ? ` · ${formatMoney(trade.fees)} fees` : ""}`} />
+                <StatCard label="R-multiple" tone={r == null ? "default" : r >= 0 ? "success" : "danger"} value={formatR(r)} hint={r == null ? "No stop loss recorded" : "Profit ÷ initial risk"} />
+                <StatCard label="Entry → Exit" value={<span className="text-lg sm:text-xl">{trade.entry} → {trade.exit}</span>} hint={trade.pips != null ? `${trade.pips > 0 ? "+" : ""}${trade.pips} pips` : "Price"} />
+                <StatCard label="Duration" value={<span className="text-lg sm:text-xl">{trade.duration || "—"}</span>} hint={fmt(trade.startDate)} />
             </div>
 
-            <div className="relative z-10 max-w-7xl mx-auto px-3 sm:px-6 py-6 sm:py-8 space-y-4 sm:space-y-6">
-                {/* Trade Summary Cards */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4">
-                    <div className="bg-card/60 backdrop-blur-sm border border-border rounded-xl p-3 sm:p-5">
-                        <div className="text-foreground/50 text-xs mb-2 tracking-wider uppercase">Asset</div>
-                        <div className="text-xl sm:text-2xl font-medium">{trade.asset}</div>
-                    </div>
-                    <div className="bg-card/60 backdrop-blur-sm border border-border rounded-xl p-3 sm:p-5">
-                        <div className="text-foreground/50 text-xs mb-2 tracking-wider uppercase flex items-center gap-1 sm:gap-1.5">
-                            <DollarSign className="w-3 sm:w-3.5 h-3 sm:h-3.5 flex-shrink-0" />
-                            <span className="hidden sm:inline">Entry → Exit</span>
-                            <span className="sm:hidden">Entry/Exit</span>
-                        </div>
-                        <div className="text-lg sm:text-xl font-medium truncate">${trade.entry} → ${trade.exit}</div>
-                    </div>
-                    <div className="bg-card/60 backdrop-blur-sm border border-border rounded-xl p-3 sm:p-5">
-                        <div className="text-foreground/50 text-xs mb-2 tracking-wider uppercase">P&L</div>
-                        <div className={`text-lg sm:text-2xl font-medium ${adjustedPnl >= 0 ? "text-primary" : "text-destructive"}`}>
-                            {adjustedPnl >= 0 ? "+" : ""}${adjustedPnl.toFixed(2)} <span className="text-xs sm:text-base opacity-70">({trade.pnl >= 0 ? "+" : ""}{trade.pnlPercent?.toFixed(2) || "0.00"}%)</span>
-                        </div>
-                    </div>
-                    <div className="bg-card/60 backdrop-blur-sm border border-border rounded-xl p-3 sm:p-5">
-                        <div className="text-foreground/50 text-xs mb-2 tracking-wider uppercase">Date</div>
-                        <div className="text-sm sm:text-lg">{new Date(trade.startDate).toLocaleDateString()}</div>
-                        <div className="text-xs text-foreground/50 mt-0.5">{new Date(trade.startDate).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
-                    </div>
-                </div>
+            <div className="grid gap-4 lg:grid-cols-3">
+                <Panel title="Risk & execution" icon={Shield}>
+                    <DetailList rows={[
+                        { label: "Stop loss", value: <span className="num">{trade.stopLoss ?? "—"}</span> },
+                        { label: "Take profit", value: <span className="num">{trade.takeProfit ?? "—"}</span> },
+                        { label: "Planned R:R", value: <span className="num">{plannedRR ? `1 : ${plannedRR.toFixed(2)}` : "—"}</span> },
+                        { label: "Position size", value: <span className="num">{trade.positionSize ?? "—"}</span> },
+                        { label: "Fees", value: <span className="num">{trade.fees ? formatMoney(trade.fees) : "—"}</span> },
+                        ...(trade.actualPnl != null ? [{ label: "Actual P&L (broker)", value: <span className="num">{formatMoney(trade.actualPnl, { sign: true })}</span> }] : []),
+                    ]} />
+                </Panel>
 
-                {/* Trade Details */}
-                <div className="bg-card/40 backdrop-blur-sm border border-border rounded-xl p-4 sm:p-6">
-                    <h3 className="text-lg tracking-tight mb-4">Trade Details</h3>
-                    <div className="space-y-3">
-                        <div className="flex justify-between py-2 border-b border-border">
-                            <span className="text-foreground/50 text-sm">Direction</span>
-                            <span className={`text-sm uppercase font-medium ${trade.direction === 'long' ? 'text-primary' : 'text-destructive'}`}>{trade.direction}</span>
-                        </div>
-                        <div className="flex justify-between py-2 border-b border-border">
-                            <span className="text-foreground/50 text-sm">Pips</span>
-                            <span className="text-sm text-foreground">{trade.pips || "-"}</span>
-                        </div>
-                        <div className="flex justify-between py-2 border-b border-border">
-                            <span className="text-foreground/50 text-sm">Strategy</span>
-                            <span className="text-sm truncate max-w-[150px] text-right" title={tradeRationale.strategy}>{tradeRationale.strategy}</span>
-                        </div>
-                        <div className="flex justify-between py-2">
-                            <span className="text-foreground/50 text-sm">Trade ID</span>
-                            <span className="text-sm text-foreground/60">#{String(trade.id).padStart(6, '0')}</span>
-                        </div>
-                    </div>
-                </div>
-
-                
-                {/* Trade Review Section */}
-                {trade.review && (
-                    <div className="bg-card/40 backdrop-blur-sm border border-border rounded-xl p-4 sm:p-6">
-                        <div className="mb-4">
-                            <h2 className="text-lg sm:text-xl tracking-tight mb-1">Trade Review</h2>
-                            <p className="text-foreground/50 text-xs sm:text-sm">Personal analysis and lessons learned</p>
-                        </div>
-                        <div className="prose prose-invert max-w-none">
-                            <p className="text-foreground/70 leading-relaxed text-sm sm:text-base">{trade.review}</p>
-                        </div>
-                    </div>
-                )}
-
-                {/* Trade Photos */}
-                {hasImages && (
-                    <div className="bg-card/40 backdrop-blur-sm border border-border rounded-xl p-4 sm:p-6">
-                        <div className="mb-4 sm:mb-6">
-                            <div className="flex items-center justify-between gap-4">
-                                <div>
-                                    <h2 className="text-lg sm:text-xl tracking-tight">Added Trade Photos</h2>
-                                    <p className="text-foreground/50 text-xs sm:text-sm">Screenshots and chart images attached when the trade was created.</p>
-                                </div>
-                                <span className="inline-flex items-center rounded-full bg-muted/80 px-3 py-1 text-xs uppercase tracking-[0.2em] text-foreground/70">
-                                    {trade.images.length} item{trade.images.length === 1 ? "" : "s"}
+                <Panel title="Context" icon={Brain}>
+                    <DetailList rows={[
+                        { label: "Setup", value: trade.setup || "—" },
+                        { label: "Followed plan", value: trade.followedPlan == null ? "—" : <span className={`badge ${trade.followedPlan ? "badge-success" : "badge-danger"}`}>{trade.followedPlan ? "Yes" : "No"}</span> },
+                        { label: "Session", value: labelOf(SESSIONS, trade.session) },
+                        { label: "Emotion", value: labelOf(EMOTIONS, trade.emotion) },
+                        {
+                            label: "Confidence",
+                            value: trade.confidence ? (
+                                <span className="inline-flex gap-0.5" aria-label={`${trade.confidence} of 5`}>
+                                    {[1, 2, 3, 4, 5].map((n) => <Star key={n} className={`h-3.5 w-3.5 ${n <= trade.confidence ? "fill-primary text-primary" : "text-subtle-foreground"}`} />)}
                                 </span>
-                            </div>
+                            ) : "—",
+                        },
+                    ]} />
+                    {trade.rulesChecked?.length > 0 && (
+                        <div className="mt-4">
+                            <div className="eyebrow mb-1.5">Rules met</div>
+                            <ul className="space-y-1 text-xs text-muted-foreground">{trade.rulesChecked.map((r) => <li key={r}>✓ {r}</li>)}</ul>
                         </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
-                            {trade.images.map((img) => (
-                                <div key={img.id || img.url} className="overflow-hidden rounded-2xl border border-border bg-background/70">
-                                    <img
-                                        src={img.url}
-                                        alt={img.timeframe ? `${img.timeframe} trade photo` : "Trade photo"}
-                                        className="h-40 w-full object-cover"
-                                    />
-                                    <div className="px-3 py-2 bg-card/70 border-t border-border text-xs text-foreground/60">
-                                        {img.timeframe ? `${img.timeframe} view` : "Attached photo"}
-                                    </div>
+                    )}
+                    {trade.mistakes?.length > 0 && (
+                        <div className="mt-4 flex flex-wrap gap-1.5">
+                            {trade.mistakes.map((m) => <span key={m} className="badge badge-danger normal-case tracking-normal">{m}</span>)}
+                        </div>
+                    )}
+                </Panel>
+
+                <Panel title="Timing" icon={Clock}>
+                    <DetailList rows={[
+                        { icon: CalendarDays, label: "Opened", value: fmt(trade.startDate) },
+                        { icon: CalendarDays, label: "Closed", value: fmt(trade.endDate) },
+                        { icon: Clock, label: "Duration", value: trade.duration || "—" },
+                        { icon: ArrowRightLeft, label: "Direction", value: <DirectionBadge direction={trade.direction} /> },
+                        { icon: Hash, label: "Trade ID", value: <span className="num text-muted-foreground">#{String(trade.id).padStart(6, "0")}</span> },
+                    ]} />
+                </Panel>
+
+                <Panel className="lg:col-span-2" title="Trade review" description="Your analysis and lessons learned" icon={NotebookPen}>
+                    {trade.review ? (
+                        <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground/85">{trade.review}</p>
+                    ) : (
+                        <EmptyState title="No review yet" description="Use Edit to write what went well and what to improve."
+                            action={<button className="btn btn-secondary btn-sm" onClick={() => setEditOpen(true)}><Edit2 /> Write a review</button>} />
+                    )}
+                </Panel>
+
+                <Panel title="Notes" description="Follow-ups added after the trade" icon={MessageSquareText}>
+                    {loading && !full ? <Spinner /> : <Notes tradeId={trade.id} initialNotes={full?.notes} disabled={isLocal} />}
+                </Panel>
+
+                <Panel className="lg:col-span-3" title="Chart screenshots" description="Multi-timeframe analysis" icon={ImageIcon}
+                    actions={images.length > 0 && <span className="badge badge-neutral">{images.length} image{images.length === 1 ? "" : "s"}</span>}>
+                    {loading && !full ? (
+                        <div className="flex justify-center py-8"><Spinner /></div>
+                    ) : images.length === 0 ? (
+                        <EmptyState title="No screenshots" description="Paste or drop chart images when editing this trade." />
+                    ) : (
+                        <>
+                            {timeframes.length > 1 && (
+                                <div className="mb-4 flex flex-wrap gap-1.5">
+                                    {["all", ...timeframes].map((tf) => (
+                                        <button key={tf} onClick={() => setTimeframe(tf)}
+                                            className={`rounded-md border px-3 py-1 text-xs font-semibold ${timeframe === tf ? "border-primary/50 bg-primary-soft text-primary" : "border-border text-muted-foreground hover:text-foreground"}`}>
+                                            {tf === "all" ? "All" : tf}
+                                        </button>
+                                    ))}
                                 </div>
-                            ))}
-                        </div>
-                    </div>
-                )}
-
-                {/* Chart Images & Timeframe Analysis */}
-                {(hasImages || hasAnalysis) && (
-                    <div className="bg-card/40 backdrop-blur-sm border border-border rounded-xl p-4 sm:p-6">
-                        <div className="mb-4 sm:mb-6">
-                            <div className="flex items-center gap-2 sm:gap-3 mb-1">
-                                <ImageIcon className="w-5 sm:w-6 h-5 sm:h-6 text-primary flex-shrink-0" />
-                                <h2 className="text-lg sm:text-xl tracking-tight">Multi-Timeframe Analysis</h2>
-                            </div>
-                            <p className="text-foreground/50 text-xs sm:text-sm">Chart screenshots and analysis across different timeframes</p>
-                        </div>
-
-                        <Tabs value={selectedTimeframe} onValueChange={setSelectedTimeframe} className="space-y-4 sm:space-y-6">
-                            <TabsList className="bg-muted border border-border p-1 w-full justify-start overflow-x-auto">
-                                {trade.images?.map((img) => (
-                                    <TabsTrigger
-                                        key={img.timeframe}
-                                        value={img.timeframe}
-                                        className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground px-3 sm:px-4 text-xs sm:text-sm"
-                                    >
-                                        {img.timeframe}
-                                    </TabsTrigger>
+                            )}
+                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                                {shownImages.map((img) => (
+                                    <button key={img.id || img.url} onClick={() => setLightbox(img)} className="group relative overflow-hidden rounded-xl border border-border bg-surface text-left">
+                                        <img src={img.url} alt={`${img.timeframe} chart`} className="h-56 w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]" />
+                                        <span className="absolute left-2 top-2 rounded-md bg-primary px-1.5 py-0.5 text-[11px] font-semibold text-primary-foreground">{img.timeframe}</span>
+                                        <span className="absolute right-2 top-2 rounded-md bg-black/60 p-1 text-white opacity-0 transition-opacity group-hover:opacity-100"><Maximize2 className="h-3.5 w-3.5" /></span>
+                                    </button>
                                 ))}
-                            </TabsList>
-
-                            {trade.images?.map((img) => {
-                                return (
-                                    <TabsContent key={img.timeframe} value={img.timeframe} className="space-y-4 mt-4 sm:mt-6">
-                                        {/* Chart Image */}
-                                        <div className="rounded-xl overflow-hidden border border-border bg-card/40 flex justify-center max-h-[500px] sm:max-h-[600px]">
-                                            <img
-                                                src={img.url}
-                                                alt={`${img.timeframe} chart`}
-                                                className="max-h-full w-auto object-contain"
-                                            />
-                                        </div>
-                                    </TabsContent>
-                                );
-                            })}
-                        </Tabs>
-                    </div>
-                )}
+                            </div>
+                        </>
+                    )}
+                </Panel>
             </div>
+
+            {lightbox && (
+                <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm" onClick={() => setLightbox(null)} role="dialog" aria-label="Screenshot">
+                    <button className="absolute right-4 top-4 btn btn-icon bg-white/10 text-white hover:bg-white/20" aria-label="Close"><X /></button>
+                    <img src={lightbox.url} alt={`${lightbox.timeframe} chart`} className="max-h-[90vh] max-w-full rounded-lg object-contain" onClick={(e) => e.stopPropagation()} />
+                </div>
+            )}
+
+            <TradeDialog open={editOpen} onOpenChange={setEditOpen} trade={trade} onSave={handleSave} />
         </div>
     );
 }

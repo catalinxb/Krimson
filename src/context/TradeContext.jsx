@@ -1,879 +1,511 @@
-﻿import React, { createContext, useContext, useCallback, useEffect, useRef, useState } from "react";
+﻿import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "./AuthContext";
+import { API_BASE_URL } from "../lib/api";
 
-const initialTrades = [
-    { id: 1, asset: "BTC/USDT", entry: 42500, exit: 45200, pnl: 2700, pnlPercent: 6.35, status: "winner", direction: "long", startDate: "2026-03-15T09:30", endDate: "2026-03-16T14:45", pips: 270, review: "Strong bullish momentum confirmed on 4H chart. Entry taken after breakout above resistance.", duration: "10h 30m" },
-    { id: 2, asset: "ETH/USDT", entry: 2850, exit: 2720, pnl: -130, pnlPercent: -4.56, status: "loser", direction: "long", startDate: "2026-03-14T11:00", endDate: "2026-03-15T16:20", pips: -130, review: "Failed breakout, should have respected the bearish divergence.", duration: "5h 20m" }
-];
+// The server is the source of truth. The full book (without image payloads) is loaded once
+// and cached per user in localStorage so the app still works offline; changes made offline
+// are queued and replayed when the connection returns.
 
-const STORAGE_TRADES_KEY = 'trade_dashboard_trades';
-const STORAGE_QUEUE_KEY = 'trade_dashboard_queue';
-const STORAGE_PROFILE_KEY = 'trade_dashboard_profile';
-const API_BASE_URL = 'https://krimson-3cnv.onrender.com';
 const GRAPHQL_ENDPOINT = `${API_BASE_URL}/graphql`;
-// Use backend server for WebSocket
-const WS_BASE = typeof window !== 'undefined'
-    ? `wss://krimson-3cnv.onrender.com/ws`
-    : '';
+const TRADE_FIELDS = `id asset entry exit pnl pnlPercent status direction startDate endDate pips review duration
+  noteCount imageCount stopLoss takeProfit positionSize fees setup session emotion confidence mistakes rMultiple
+  actualPnl followedPlan rulesChecked`;
+const PROFILE_FIELDS = `displayName pipValue theme startingBalance dailyLossLimit maxTradesPerDay monthlyTarget maxRiskPct`;
+const PLAYBOOK_FIELDS = `id name description rules createdAt updatedAt`;
+const JOURNAL_FIELDS = `id date premarket review mood updatedAt`;
 
-const defaultProfile = {
-    displayName: 'Anon Trader',
-    email: '',
-    password: '',
-    pipValue: 1.0
-};
+const defaultProfile = { displayName: "Anon Trader", pipValue: 1, theme: "dark" };
 
-const TradeContext = createContext({
-    trades: [],
-    addTrade: () => {},
-    editTrade: () => {},
-    deleteTrade: () => {},
-    getTrade: () => null,
-    isOnline: true,
-    syncStatus: 'idle',
-    serverNotice: '',
-    queuedOperations: 0,
-    currentUser: null,
-    chatMessages: [],
-    chatInput: '',
-    login: async () => {},
-    logout: () => {},
-    sendChatMessage: async () => {},
-    setChatInput: () => {}
-});
+const storageKey = (kind, userId) => `krimson_${kind}:${userId ?? "guest"}`;
 
-function safeParse(value, fallback) {
+function load(key, fallback) {
+    if (typeof window === "undefined") return fallback;
     try {
-        return value ? JSON.parse(value) : fallback;
+        const raw = window.localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
     } catch {
         return fallback;
     }
 }
 
-function deduplicateTrades(trades) {
-    const map = new Map();
-    trades.forEach((trade) => map.set(trade.id, trade));
-    return Array.from(map.values());
-}
-
-function loadFromStorage(key, fallback) {
-    if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
-        return fallback;
-    }
-
-    const stored = safeParse(window.localStorage.getItem(key), fallback);
-    // Ensure no duplicates in loaded data
-    return Array.isArray(stored) ? deduplicateTrades(stored) : stored;
-}
-
-function saveToStorage(key, value) {
-    if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
-        return;
-    }
-
+function save(key, value) {
+    if (typeof window === "undefined") return;
     try {
         window.localStorage.setItem(key, JSON.stringify(value));
     } catch {
-        // Ignore storage failures in restricted environments.
+        // Quota exceeded or storage blocked - the server copy is still authoritative.
     }
 }
 
-function sortTrades(trades) {
-    return [...trades].sort((a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime());
-}
+const sortTrades = (list) => [...list].sort((a, b) => new Date(b.startDate) - new Date(a.startDate));
+const stripImages = (t) => ({ ...t, images: undefined, imageCount: t.images?.length ?? t.imageCount ?? 0 });
+const tempId = () => `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const isLocalId = (id) => String(id).startsWith("local-");
 
-function mergeTrades(existingTrades, incomingTrades) {
-    const map = new Map();
-    // Add existing trades
-    existingTrades.forEach((trade) => map.set(trade.id, trade));
-    // Add/override with incoming trades
-    incomingTrades.forEach((trade) => map.set(trade.id, trade));
-    return sortTrades(Array.from(map.values()));
-}
-
-function createTempId() {
-    return `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function normalizeTradeForApi(trade) {
-    const payload = {
+function toInput(trade) {
+    const num = (v) => (v === "" || v === null || v === undefined || Number.isNaN(Number(v)) ? null : Number(v));
+    const input = {
         asset: trade.asset,
-        entry: trade.entry,
-        exit: trade.exit,
+        entry: Number(trade.entry),
+        exit: Number(trade.exit),
         direction: trade.direction,
         status: trade.status,
-        startDate: trade.startDate,
-        endDate: trade.endDate,
-        pips: trade.pips != null ? trade.pips : null,
-        review: trade.review || ''
+        startDate: new Date(trade.startDate).toISOString(),
+        endDate: new Date(trade.endDate).toISOString(),
+        pips: trade.pips === "" || trade.pips == null ? null : Math.round(Number(trade.pips)),
+        review: trade.review || "",
+        stopLoss: num(trade.stopLoss),
+        takeProfit: num(trade.takeProfit),
+        positionSize: num(trade.positionSize),
+        fees: num(trade.fees),
+        setup: trade.setup || null,
+        session: trade.session || null,
+        emotion: trade.emotion || null,
+        confidence: trade.confidence ? Number(trade.confidence) : null,
+        mistakes: trade.mistakes || [],
+        actualPnl: num(trade.actualPnl),
+        followedPlan: typeof trade.followedPlan === "boolean" ? trade.followedPlan : null,
+        rulesChecked: trade.rulesChecked || [],
     };
-    return payload;
-}
-
-const defaultStats = {
-    totalTrades: 0,
-    winners: 0,
-    losers: 0,
-    breakeven: 0,
-    winRate: 0,
-    totalPnL: 0,
-    avgWin: 0,
-    avgLoss: 0,
-    profitFactor: 0,
-    notesCount: 0
-};
-
-function getAdjustedPnl(trade, profile) {
-    if (trade?.pips != null && typeof profile?.pipValue === 'number') {
-        return trade.pips * profile.pipValue;
+    // Only send images when they were loaded/edited; omitting keeps the server copy intact.
+    if (Array.isArray(trade.images)) {
+        input.images = trade.images.map((img) => ({ url: img.url, timeframe: img.timeframe }));
     }
-    return trade?.pnl ?? 0;
+    return input;
 }
 
-function calculateDuration(startDate, endDate) {
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    const diffMs = end - start;
-    if (Number.isNaN(diffMs) || diffMs < 0) {
-        return 'Pending';
-    }
-    const hours = Math.floor(diffMs / (1000 * 60 * 60));
-    const minutes = Math.round((diffMs % (1000 * 60 * 60)) / (1000 * 60));
-    return `${hours}h ${minutes}m`;
+function localTradeFrom(trade, id) {
+    const entry = Number(trade.entry);
+    const exit = Number(trade.exit);
+    const pnl = trade.direction === "long" ? exit - entry : entry - exit;
+    return {
+        ...trade,
+        id,
+        entry,
+        exit,
+        pnl,
+        pnlPercent: entry ? (pnl / entry) * 100 : 0,
+        pips: trade.pips === "" || trade.pips == null ? null : Number(trade.pips),
+        mistakes: trade.mistakes || [],
+        noteCount: trade.noteCount || 0,
+    };
 }
+
+class NetworkError extends Error {}
+
+const TradeContext = createContext({
+    trades: [],
+    isLoading: false,
+    isOnline: true,
+    syncStatus: "idle",
+    serverNotice: "",
+    queuedOperations: 0,
+    profile: defaultProfile,
+    saveProfile: async () => {},
+    refreshTrades: async () => {},
+    addTrade: async () => {},
+    editTrade: async () => {},
+    deleteTrade: async () => {},
+    getTrade: () => null,
+    fetchTradeById: async () => null,
+    createNote: async () => {},
+    updateNote: async () => {},
+    deleteNote: async () => {},
+    loadAuditOverview: async () => ({ logs: [], observations: [] }),
+    playbook: [],
+    savePlaybookSetup: async () => {},
+    deletePlaybookSetup: async () => {},
+    journal: [],
+    saveJournalEntry: async () => {},
+    deleteJournalEntry: async () => {},
+    importTrades: async () => ({ imported: 0, rejected: 0, errors: [] }),
+    loadDemoTrades: async () => 0,
+    currentUser: null,
+});
 
 export function TradeProvider({ children }) {
-    const { currentUser, isAuthenticated, authHeaders, logout: authLogout } = useAuth();
+    const { currentUser, isAuthenticated, authFetch, refreshAccessToken, updateUser } = useAuth();
+    const userId = currentUser?.id ?? null;
 
-    const [trades, setTrades] = useState(() => loadFromStorage(STORAGE_TRADES_KEY, initialTrades));
-    const [queue, setQueue] = useState(() => loadFromStorage(STORAGE_QUEUE_KEY, []));
-    const [profile, setProfile] = useState(() => loadFromStorage(STORAGE_PROFILE_KEY, defaultProfile));
-    const [stats, setStats] = useState(defaultStats);
-    const [pagination, setPagination] = useState({ page: 0, limit: 8, total: 0, pages: 0 });
-    const [isLoadingPage, setIsLoadingPage] = useState(false);
-    const [hasMore, setHasMore] = useState(true);
-    const [chatMessages, setChatMessages] = useState([]);
-    const [chatInput, setChatInput] = useState('');
-    const [generatorRunning, setGeneratorRunning] = useState(false);
-    const [isOnline, setIsOnline] = useState(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
-    const [syncStatus, setSyncStatus] = useState('idle');
-    const [serverNotice, setServerNotice] = useState('Ready');
-    const wsRef = useRef(null);
-    const isSyncingRef = useRef(false);
-    const reconnectTimer = useRef(null);
-    const isMountedRef = useRef(false);
-    const hasBootstrappedRef = useRef(false);
+    const [trades, setTrades] = useState(() => sortTrades(load(storageKey("trades", userId), [])));
+    const [queue, setQueue] = useState(() => load(storageKey("queue", userId), []));
+    const [guestProfile, setGuestProfile] = useState(() => ({ ...defaultProfile, ...load(storageKey("profile", null), {}) }));
+    const [isLoading, setIsLoading] = useState(false);
+    const [isOnline, setIsOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
+    const [syncStatus, setSyncStatus] = useState("idle");
+    const [serverNotice, setServerNotice] = useState("Ready");
+    const [playbook, setPlaybook] = useState(() => load(storageKey("playbook", userId), []));
+    const [journal, setJournal] = useState(() => load(storageKey("journal", userId), []));
+
     const tradesRef = useRef(trades);
     const queueRef = useRef(queue);
-    const loadedPagesRef = useRef(new Set());
-    const prefetchCacheRef = useRef({});
-    const prefetchTradePageRef = useRef(null);
+    const syncingRef = useRef(false);
+
+    const commitTrades = useCallback((updater) => {
+        setTrades((prev) => {
+            const next = sortTrades(typeof updater === "function" ? updater(prev) : updater);
+            tradesRef.current = next;
+            save(storageKey("trades", userId), next.map(stripImages));
+            return next;
+        });
+    }, [userId]);
+
+    const commitQueue = useCallback((next) => {
+        queueRef.current = next;
+        setQueue(next);
+        save(storageKey("queue", userId), next);
+    }, [userId]);
+
+    // Switch caches when the signed-in user changes
+    const firstUserRef = useRef(userId);
+    useEffect(() => {
+        if (firstUserRef.current === userId) return;
+        firstUserRef.current = userId;
+        const cached = sortTrades(load(storageKey("trades", userId), []));
+        const cachedQueue = load(storageKey("queue", userId), []);
+        tradesRef.current = cached;
+        queueRef.current = cachedQueue;
+        setTrades(cached);
+        setQueue(cachedQueue);
+        setPlaybook(load(storageKey("playbook", userId), []));
+        setJournal(load(storageKey("journal", userId), []));
+    }, [userId]);
 
     useEffect(() => {
-        tradesRef.current = trades;
-    }, [trades]);
-
-    useEffect(() => {
-        queueRef.current = queue;
-    }, [queue]);
-
-    const persistTrades = (nextTrades) => {
-        if (typeof nextTrades === 'function') {
-            setTrades((prev) => {
-                const updated = nextTrades(prev);
-                saveToStorage(STORAGE_TRADES_KEY, updated);
-                return updated;
-            });
-        } else {
-            setTrades(nextTrades);
-            saveToStorage(STORAGE_TRADES_KEY, nextTrades);
-        }
-    };
-
-    const persistQueue = (nextQueue) => {
-        setQueue(nextQueue);
-        saveToStorage(STORAGE_QUEUE_KEY, nextQueue);
-    };
-
-    const persistProfile = (nextProfile) => {
-        setProfile(nextProfile);
-        saveToStorage(STORAGE_PROFILE_KEY, nextProfile);
-    };
-
-    // Use authHeaders from AuthContext directly
-    const getAuthHeaders = () => authHeaders();
-
-    const graphqlFetch = async (query, variables = {}) => {
-        if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-            throw new Error('Fetch is unavailable');
-        }
-
-        const endpoint = GRAPHQL_ENDPOINT;
-        let response;
-        try {
-            response = await window.fetch(endpoint, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...getAuthHeaders()
-                },
-                body: JSON.stringify({ query, variables })
-            });
-        } catch (fetchError) {
-            throw new Error(`Unable to reach GraphQL endpoint ${endpoint}: ${fetchError.message}`);
-        }
-
-        let payload;
-        try {
-            payload = await response.json();
-        } catch (parseError) {
-            throw new Error(`Invalid JSON response from GraphQL endpoint ${endpoint}: ${parseError.message}`);
-        }
-
-        if (!response.ok || payload.errors) {
-            const errorMessage = payload.errors?.[0]?.message || 'GraphQL request failed';
-            throw new Error(errorMessage);
-        }
-
-        return payload.data;
-    };
-
-    const saveProfile = (updated) => {
-        persistProfile({ ...profile, ...updated });
-    };
-
-    const loadStats = async () => {
-        try {
-            const query = `query Stats { stats { totalTrades winners losers breakeven winRate totalPnL avgWin avgLoss profitFactor notesCount } }`;
-            const data = await graphqlFetch(query);
-            if (data?.stats) {
-                setStats(data.stats);
-            }
-        } catch (err) {
-            console.error('loadStats error:', err.message);
-        }
-    };
-
-    const loadAuditOverview = async (limit = 200) => {
-        try {
-            const response = await window.fetch(`/api/trades/audit/overview?limit=${limit}`, {
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...getAuthHeaders()
-                }
-            });
-            const payload = await response.json();
-            if (!response.ok) {
-                throw new Error(payload.error || 'Failed to fetch audit overview');
-            }
-            return payload;
-        } catch (error) {
-            setServerNotice('Unable to load audit logs: ' + error.message);
-            return { logs: [], observations: [] };
-        }
-    };
-
-    // Note: login/logout are now handled by AuthContext
-    // These are kept for backward compatibility but delegate to AuthContext
-    const login = async (email, password) => {
-        console.warn('TradeContext.login is deprecated. Use AuthContext.login instead.');
-        return null;
-    };
-
-    const logout = () => {
-        authLogout();
-        setServerNotice('Logged out');
-    };
-
-    const loadChatMessages = async () => {
-        try {
-            const response = await window.fetch(`${API_BASE_URL}/api/trades/chat/messages`, {
-                headers: getAuthHeaders()
-            });
-            if (!response.ok) {
-                throw new Error('Unable to fetch chat history');
-            }
-            const data = await response.json();
-            setChatMessages(data);
-        } catch {
-            // ignore failures until connection returns
-        }
-    };
-
-    const sendChatMessage = async (sender, text, room = 'global') => {
-        if (!sender || !text) {
-            return;
-        }
-
-        try {
-            const response = await window.fetch(`${API_BASE_URL}/api/trades/chat/messages`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-                body: JSON.stringify({ sender, text, room })
-            });
-            const message = await response.json();
-            if (response.ok) {
-                setChatMessages((current) => [...current, message]);
-                return message;
-            }
-            throw new Error(message.error || 'Failed to send');
-        } catch (error) {
-            setServerNotice('Chat send failed: ' + error.message);
-        }
-    };
-
-    const startGenerator = async () => {
-        try {
-            console.log('Starting generator...');
-            const response = await window.fetch(`${API_BASE_URL}/api/trades/generator/start`, {
-                method: 'POST',
-                headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-                body: JSON.stringify({ force: true })
-            });
-            console.log('Generator response status:', response.status);
-            const payload = await response.json();
-            console.log('Generator response:', payload);
-            if (!response.ok) {
-                throw new Error(payload.error || 'Failed to start generator');
-            }
-            setGeneratorRunning(true);
-            setServerNotice('Trade generator started');
-            // Immediate refresh to show trades
-            setTimeout(() => loadTradePage(1, pagination.limit), 500);
-            return true;
-        } catch (error) {
-            setServerNotice('Could not start generator: ' + error.message);
-            return false;
-        }
-    };
-
-    const stopGenerator = async () => {
-        try {
-            const response = await window.fetch(`${API_BASE_URL}/api/trades/generator/stop`, { method: 'POST', headers: getAuthHeaders() });
-            const payload = await response.json();
-            if (!response.ok) {
-                throw new Error(payload.error || 'Failed to stop generator');
-            }
-            setGeneratorRunning(false);
-            setServerNotice('Trade generator stopped');
-            return true;
-        } catch (error) {
-            setServerNotice('Could not stop generator: ' + error.message);
-            return false;
-        }
-    };
-
-    const loadTradePage = useCallback(async (page = 1, limit = pagination.limit) => {
-        // Skip if not authenticated - protected data requires login
-        if (!isAuthenticated) {
-            return null;
-        }
-        if (loadedPagesRef.current.has(page) || isLoadingPage || (pagination.pages && page > pagination.pages)) {
-            return null;
-        }
-
-        setIsLoadingPage(true);
-        try {
-            const query = `query TradesPage($page: Int!, $limit: Int!) {\n                trades(page: $page, limit: $limit) {\n                    trades {\n                        id\n                        asset\n                        entry\n                        exit\n                        pnl\n                        pnlPercent\n                        status\n                        direction\n                        startDate\n                        endDate\n                        pips\n                        review\n                        duration\n                        noteCount\n                    }\n                    pagination {\n                        page\n                        limit\n                        total\n                        pages\n                    }\n                }\n                stats {\n                    totalTrades\n                    winners\n                    losers\n                    breakeven\n                    winRate\n                    totalPnL\n                    avgWin\n                    avgLoss\n                    profitFactor\n                    notesCount\n                }\n            }`;
-
-            const data = await graphqlFetch(query, { page, limit });
-            const pageData = data?.trades;
-            if (!pageData) {
-                return null;
-            }
-
-            // Always merge to prevent duplicate local trades
-            setTrades((previousTrades) => mergeTrades(previousTrades, pageData.trades));
-
-            setPagination(pageData.pagination);
-            setHasMore(pageData.pagination.page < pageData.pagination.pages);
-            loadedPagesRef.current.add(pageData.pagination.page);
-            setStats(data.stats || defaultStats);
-
-            const nextPage = pageData.pagination.page + 1;
-            if (nextPage <= pageData.pagination.pages && prefetchTradePageRef.current) {
-                prefetchTradePageRef.current(nextPage, pageData.pagination.limit);
-            }
-
-            return pageData;
-        } catch (error) {
-            console.error('loadTradePage error:', error);
-            return null;
-        } finally {
-            setIsLoadingPage(false);
-        }
-    }, [isAuthenticated, isLoadingPage, pagination.pages]);
-
-    const prefetchTradePage = useCallback(async (page, limit = pagination.limit) => {
-        if (page < 1 || loadedPagesRef.current.has(page) || prefetchCacheRef.current[page]) {
-            return;
-        }
-
-        try {
-            const query = `query TradesPage($page: Int!, $limit: Int!) {\n                trades(page: $page, limit: $limit) {\n                    trades {\n                        id\n                        asset\n                        entry\n                        exit\n                        pnl\n                        pnlPercent\n                        status\n                        direction\n                        startDate\n                        endDate\n                        pips\n                        review\n                        duration\n                        noteCount\n                    }\n                    pagination {\n                        page\n                        limit\n                        total\n                        pages\n                    }\n                }\n            }`;
-            const data = await graphqlFetch(query, { page, limit });
-            if (data?.trades) {
-                prefetchCacheRef.current[page] = data.trades;
-            }
-        } catch (error) {
-            // ignore prefetch failures but log in dev
-            if (import.meta.env.DEV) {
-                console.debug('prefetchTradePage failed:', error.message);
-            }
-        }
-    }, [pagination.limit]);
-
-    // Store prefetchTradePage in ref to avoid circular dependency
-    useEffect(() => {
-        prefetchTradePageRef.current = prefetchTradePage;
-    }, [prefetchTradePage]);
-
-    // Throttle loadNextPage to prevent rapid scroll requests
-    const lastLoadTimeRef = useRef(0);
-
-    const loadNextPage = useCallback(async () => {
-        // Skip if not authenticated
-        if (!isAuthenticated) {
-            return;
-        }
-        const nextPage = pagination.page + 1;
-        if (!hasMore || nextPage <= 0) {
-            return;
-        }
-
-        // Throttle: wait at least 500ms between load requests
-        const now = Date.now();
-        if (now - lastLoadTimeRef.current < 500) {
-            return;
-        }
-        lastLoadTimeRef.current = now;
-
-        if (prefetchCacheRef.current[nextPage]) {
-            const pageData = prefetchCacheRef.current[nextPage];
-            delete prefetchCacheRef.current[nextPage];
-            setTrades((previousTrades) => mergeTrades(previousTrades, pageData.trades));
-            setPagination(pageData.pagination);
-            setHasMore(pageData.pagination.page < pageData.pagination.pages);
-            loadedPagesRef.current.add(pageData.pagination.page);
-            if (prefetchTradePageRef.current) {
-                prefetchTradePageRef.current(pageData.pagination.page + 1, pageData.pagination.limit);
-            }
-            return;
-        }
-
-        await loadTradePage(nextPage, pagination.limit);
-    }, [isAuthenticated, pagination.page, pagination.limit, hasMore, loadTradePage]);
-
-    const fetchTradeById = async (id) => {
-        const query = `query TradeById($id: ID!) {\n            trade(id: $id) {\n                id\n                asset\n                entry\n                exit\n                pnl\n                pnlPercent\n                status\n                direction\n                startDate\n                endDate\n                pips\n                review\n                duration\n                noteCount\n                notes {\n                    id\n                    tradeId\n                    content\n                    createdAt\n                    updatedAt\n                }\n            }\n        }`;
-
-        try {
-            const data = await graphqlFetch(query, { id });
-            if (data?.trade) {
-                persistTrades((current) => mergeTrades(current, [data.trade]));
-                return data.trade;
-            }
-        } catch {
-            // ignore fetch errors here
-        }
-        return null;
-    };
-
-    const createNote = async (tradeId, content) => {
-        try {
-            const query = `mutation CreateNote($tradeId: ID!, $content: String!) {\n                createNote(tradeId: $tradeId, content: $content) {\n                    id\n                    tradeId\n                    content\n                    createdAt\n                    updatedAt\n                }\n            }`;
-            await graphqlFetch(query, { tradeId, content });
-            await fetchTradeById(tradeId);
-        } catch (error) {
-            setServerNotice('Could not save note: ' + error.message);
-        }
-    };
-
-    const updateNote = async (id, content, tradeId) => {
-        try {
-            const query = `mutation UpdateNote($id: ID!, $content: String!) {\n                updateNote(id: $id, content: $content) {\n                    id\n                    tradeId\n                    content\n                    createdAt\n                    updatedAt\n                }\n            }`;
-            await graphqlFetch(query, { id, content });
-            if (tradeId) {
-                await fetchTradeById(tradeId);
-            }
-        } catch (error) {
-            setServerNotice('Could not update note: ' + error.message);
-        }
-    };
-
-    const deleteNote = async (id, tradeId) => {
-        try {
-            const query = `mutation DeleteNote($id: ID!) {\n                deleteNote(id: $id)\n            }`;
-            await graphqlFetch(query, { id });
-            if (tradeId) {
-                await fetchTradeById(tradeId);
-            }
-        } catch (error) {
-            setServerNotice('Could not delete note: ' + error.message);
-        }
-    };
-
-    const loadInitialTradePages = async () => {
-        await loadTradePage(1, pagination.limit);
-    };
-
-    const handleOfflineCreate = (trade) => {
-        const tempId = trade.id || createTempId();
-        const tradeWithTempId = {
-            ...trade,
-            id: tempId,
-            duration: trade.duration || calculateDuration(trade.startDate, trade.endDate) || 'Pending'
-        };
-
-        const currentQueue = queueRef.current;
-
-        // Note: trade is already added to trades list by addTrade, just queue it
-        persistQueue([...currentQueue, { type: 'create', trade: tradeWithTempId }]);
-        setServerNotice('Queued new trade for synchronization');
-    };
-
-    const handleOfflineEdit = (updatedTrade) => {
-        const currentTrades = tradesRef.current;
-        const currentQueue = queueRef.current;
-
-        if (updatedTrade.id?.toString().startsWith('local-')) {
-            persistQueue(currentQueue.map((item) => {
-                if (item.type === 'create' && item.trade.id === updatedTrade.id) {
-                    return { ...item, trade: { ...item.trade, ...updatedTrade } };
-                }
-                return item;
-            }));
-        } else {
-            persistQueue([...currentQueue, { type: 'update', trade: updatedTrade }]);
-        }
-
-        persistTrades(currentTrades.map((trade) => trade.id === updatedTrade.id ? { ...trade, ...updatedTrade } : trade));
-        setServerNotice('Queued trade update for synchronization');
-    };
-
-    const handleOfflineDelete = (id) => {
-        const currentTrades = tradesRef.current;
-        const currentQueue = queueRef.current;
-
-        if (id?.toString().startsWith('local-')) {
-            persistQueue(currentQueue.filter((item) => !(item.type === 'create' && item.trade.id === id)));
-            persistTrades(currentTrades.filter((trade) => trade.id !== id));
-            setServerNotice('Removed local unsynced trade');
-            return;
-        }
-
-        persistQueue([...currentQueue, { type: 'delete', id }]);
-        persistTrades(currentTrades.filter((trade) => trade.id !== id));
-        setServerNotice('Queued trade deletion for synchronization');
-    };
-
-    const refreshServerData = async () => {
-        if (!isOnline) {
-            return;
-        }
-
-        try {
-            await loadTradePage(1, pagination.limit);
-            await loadStats();
-            setServerNotice('Latest trades synchronized');
-        } catch {
-            setServerNotice('Unable to fetch latest trades from backend');
-        }
-    };
-
-    const processQueue = async () => {
-        if (!isOnline || isSyncingRef.current || queue.length === 0) {
-            return;
-        }
-
-        isSyncingRef.current = true;
-        setSyncStatus('syncing');
-        setServerNotice('Uploading queued changes...');
-
-        let currentQueue = [...queueRef.current];
-        let currentTrades = [...tradesRef.current];
-
-        try {
-            while (currentQueue.length > 0) {
-                const item = currentQueue[0];
-
-                if (item.type === 'create') {
-                    const query = `mutation CreateTrade($input: TradeInput!) { createTrade(input: $input) { id asset entry exit pnl pnlPercent status direction startDate endDate pips review duration noteCount } }`;
-                    const data = await graphqlFetch(query, { input: normalizeTradeForApi(item.trade) });
-                    const createdTrade = data.createTrade;
-                    currentTrades = currentTrades.map((trade) => trade.id === item.trade.id ? createdTrade : trade);
-                    currentQueue = currentQueue.slice(1).map((queuedItem) => {
-                        if (queuedItem.type === 'update' && queuedItem.trade.id === item.trade.id) {
-                            return { ...queuedItem, trade: { ...queuedItem.trade, id: createdTrade.id } };
-                        }
-                        if (queuedItem.type === 'delete' && queuedItem.id === item.trade.id) {
-                            return { ...queuedItem, id: createdTrade.id };
-                        }
-                        return queuedItem;
-                    });
-                } else if (item.type === 'update') {
-                    const query = `mutation UpdateTrade($id: ID!, $input: TradeInput!) { updateTrade(id: $id, input: $input) { id asset entry exit pnl pnlPercent status direction startDate endDate pips review duration noteCount } }`;
-                    const data = await graphqlFetch(query, { id: item.trade.id, input: normalizeTradeForApi(item.trade) });
-                    const updatedTrade = data.updateTrade;
-                    currentTrades = currentTrades.map((trade) => trade.id === updatedTrade.id ? updatedTrade : trade);
-                    currentQueue = currentQueue.slice(1);
-                } else if (item.type === 'delete') {
-                    const query = `mutation DeleteTrade($id: ID!) { deleteTrade(id: $id) }`;
-                    await graphqlFetch(query, { id: item.id });
-                    currentTrades = currentTrades.filter((trade) => trade.id !== item.id);
-                    currentQueue = currentQueue.slice(1);
-                } else {
-                    currentQueue = currentQueue.slice(1);
-                }
-
-                persistQueue(currentQueue);
-                persistTrades(sortTrades(currentTrades));
-            }
-
-            setSyncStatus('idle');
-            setServerNotice('All queued changes synchronized');
-            await refreshServerData();
-        } catch {
-            setSyncStatus('failed');
-            setServerNotice('Sync failed. Will retry when connection returns.');
-        } finally {
-            isSyncingRef.current = false;
-        }
-    };
-
-    const connectWebSocket = () => {
-        // DISABLED - WebSocket causes refresh loop
-        return;
-    };
-
-    const checkConnectivity = async () => {
-        if (typeof window === 'undefined' || typeof window.fetch !== 'function') return false;
-
-        try {
-            const query = `query Health { health { status timestamp } }`;
-            await graphqlFetch(query);
-            setIsOnline(true);
-            setServerNotice('Server reachable');
-            return true;
-        } catch (error) {
-            setIsOnline(false);
-            setServerNotice('Network or server unreachable');
-            return false;
-        }
-    };
-
-    useEffect(() => {
-        if (typeof window === 'undefined') {
-            return;
-        }
-
-        isMountedRef.current = true;
-        persistTrades(sortTrades(loadFromStorage(STORAGE_TRADES_KEY, initialTrades)));
-        persistQueue(loadFromStorage(STORAGE_QUEUE_KEY, []));
-
-        if (import.meta.env.MODE === 'test') {
-            // Skip remote connectivity checks and WebSocket setup during tests.
-            return;
-        }
-
-        const handleOnline = () => {
-            checkConnectivity();
-        };
-
-        const handleOffline = () => {
-            setIsOnline(false);
-            setServerNotice('Offline mode enabled');
-        };
-
-        window.addEventListener('online', handleOnline);
-        window.addEventListener('offline', handleOffline);
-
-        // DISABLED: Initial connectivity check causing state changes
-        // const initializeRemoteServices = async () => {
-        //     await checkConnectivity();
-        // };
-        // initializeRemoteServices();
-
-        // DISABLED: Periodic check causing refresh loop
-        // const interval = setInterval(checkConnectivity, 30000);
-
-        return () => {
-            isMountedRef.current = false;
-            window.removeEventListener('online', handleOnline);
-            window.removeEventListener('offline', handleOffline);
-            // clearInterval(interval); // disabled
-            if (reconnectTimer.current) {
-                window.clearTimeout(reconnectTimer.current);
-            }
-            if (wsRef.current) {
-                wsRef.current.close();
-            }
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        const up = () => setIsOnline(true);
+        const down = () => { setIsOnline(false); setServerNotice("Offline - changes will sync when you reconnect"); };
+        window.addEventListener("online", up);
+        window.addEventListener("offline", down);
+        return () => { window.removeEventListener("online", up); window.removeEventListener("offline", down); };
     }, []);
 
-    // Single effect to handle auth/online state and WebSocket
-    useEffect(() => {
-        if (import.meta.env.MODE === 'test' || !isAuthenticated || !isOnline) {
-            if (wsRef.current) {
-                wsRef.current.close();
-            }
-            hasBootstrappedRef.current = false;
-            return;
+    const graphql = useCallback(async (query, variables = {}, retried = false) => {
+        let response;
+        try {
+            response = await authFetch(GRAPHQL_ENDPOINT, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ query, variables }),
+            });
+        } catch (err) {
+            throw new NetworkError(err?.message || "Network unavailable");
         }
-
-        // Prevent duplicate bootstrap runs
-        if (hasBootstrappedRef.current) {
-            return;
+        if (response.status >= 500) throw new NetworkError(`Server error (${response.status})`);
+        const payload = await response.json().catch(() => ({}));
+        const message = payload.errors?.[0]?.message;
+        if (message === "Authentication required" && !retried && (await refreshAccessToken())) {
+            return graphql(query, variables, true);
         }
+        if (message || !response.ok) throw new Error(message || `Request failed (${response.status})`);
+        return payload.data;
+    }, [authFetch, refreshAccessToken]);
 
-        const bootstrapRemoteServices = async () => {
-            hasBootstrappedRef.current = true;
-            await loadInitialTradePages();
-            await loadStats();
-            await loadChatMessages();
-            // WebSocket disabled - use polling instead
-        };
+    const canSync = isAuthenticated && isOnline && import.meta.env.MODE !== "test";
 
-        bootstrapRemoteServices();
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isAuthenticated, isOnline]);
-
-    // Poll for trades when generator is running
-    useEffect(() => {
-        if (!generatorRunning || !isAuthenticated) return;
-
-        const interval = setInterval(() => {
-            loadTradePage(1, pagination.limit);
-        }, 3000);
-
-        return () => clearInterval(interval);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [generatorRunning, isAuthenticated]);
-
-    // Poll for chat messages when authenticated (to replace WebSocket)
-    useEffect(() => {
+    // ---------- Loading ----------
+    const refreshTrades = useCallback(async () => {
         if (!isAuthenticated) return;
+        setIsLoading(true);
+        try {
+            const data = await graphql(`{ allTrades { ${TRADE_FIELDS} } myProfile { ${PROFILE_FIELDS} } playbook { ${PLAYBOOK_FIELDS} } journal { ${JOURNAL_FIELDS} } }`);
+            // Keep unsynced local trades visible until the queue flushes
+            const pending = tradesRef.current.filter((t) => isLocalId(t.id));
+            commitTrades([...data.allTrades, ...pending]);
+            if (data.myProfile) updateUser((u) => ({ ...u, profile: { ...(u.profile || {}), ...data.myProfile } }));
+            setPlaybook(data.playbook || []);
+            save(storageKey("playbook", userId), data.playbook || []);
+            setJournal(data.journal || []);
+            save(storageKey("journal", userId), data.journal || []);
+            setServerNotice("Synced");
+        } catch (err) {
+            setServerNotice(err instanceof NetworkError ? "Can't reach the server - showing your cached trades" : err.message);
+            if (err instanceof NetworkError) setIsOnline(false);
+        } finally {
+            setIsLoading(false);
+        }
+    }, [isAuthenticated, graphql, commitTrades, updateUser, userId]);
 
-        const interval = setInterval(() => {
-            loadChatMessages();
-        }, 3000);
+    // ---------- Offline queue ----------
+    const processQueue = useCallback(async () => {
+        if (syncingRef.current || !queueRef.current.length) return;
+        syncingRef.current = true;
+        setSyncStatus("syncing");
+        let pending = [...queueRef.current];
+        try {
+            while (pending.length) {
+                const item = pending[0];
+                if (item.type === "create") {
+                    const data = await graphql(`mutation($i: TradeInput!){ createTrade(input:$i){ ${TRADE_FIELDS} } }`, { i: item.input });
+                    const created = data.createTrade;
+                    commitTrades((prev) => prev.map((t) => (t.id === item.id ? created : t)));
+                    pending = pending.slice(1).map((q) => (q.id === item.id ? { ...q, id: created.id } : q));
+                } else if (item.type === "update") {
+                    const data = await graphql(`mutation($id: ID!, $i: TradeInput!){ updateTrade(id:$id, input:$i){ ${TRADE_FIELDS} } }`, { id: item.id, i: item.input });
+                    commitTrades((prev) => prev.map((t) => (t.id === data.updateTrade.id ? data.updateTrade : t)));
+                    pending = pending.slice(1);
+                } else if (item.type === "delete") {
+                    await graphql(`mutation($id: ID!){ deleteTrade(id:$id) }`, { id: item.id }).catch((e) => {
+                        if (!/not found/i.test(e.message)) throw e;
+                    });
+                    pending = pending.slice(1);
+                } else {
+                    pending = pending.slice(1);
+                }
+                commitQueue(pending);
+            }
+            setSyncStatus("idle");
+            setServerNotice("All offline changes synced");
+        } catch (err) {
+            if (err instanceof NetworkError) {
+                setSyncStatus("failed");
+                setServerNotice("Sync paused - will retry when the connection returns");
+            } else {
+                // The server rejected this change; drop it so the rest of the queue can continue.
+                commitQueue(pending.slice(1));
+                setSyncStatus("idle");
+                setServerNotice("A queued change was rejected: " + err.message);
+            }
+        } finally {
+            syncingRef.current = false;
+        }
+    }, [graphql, commitTrades, commitQueue]);
 
-        return () => clearInterval(interval);
+    useEffect(() => {
+        if (!canSync) return;
+        (async () => {
+            await processQueue();
+            await refreshTrades();
+        })();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isAuthenticated]);
+    }, [canSync, userId]);
 
-    const addTrade = async (trade) => {
-        const currentTrades = tradesRef.current;
-        const tempTrade = {
-            ...trade,
-            id: createTempId(),
-            createdAt: trade.createdAt || new Date().toISOString()
-        };
-
-        persistTrades(sortTrades([tempTrade, ...currentTrades]));
-
-        if (!isOnline) {
-            handleOfflineCreate(tempTrade);
-            return;
+    const enqueue = useCallback((item) => {
+        let next = [...queueRef.current];
+        if (item.type === "update" && isLocalId(item.id)) {
+            // Fold edits into the pending create
+            next = next.map((q) => (q.type === "create" && q.id === item.id ? { ...q, input: item.input } : q));
+        } else if (item.type === "delete" && isLocalId(item.id)) {
+            next = next.filter((q) => q.id !== item.id);
+        } else {
+            next.push(item);
         }
+        commitQueue(next);
+        setServerNotice("Saved offline - will sync when you reconnect");
+    }, [commitQueue]);
 
+    // ---------- CRUD ----------
+    const addTrade = useCallback(async (trade) => {
+        const id = tempId();
+        const optimistic = localTradeFrom(trade, id);
+        commitTrades((prev) => [optimistic, ...prev]);
+        const input = toInput(trade);
+        if (!canSync) { enqueue({ type: "create", id, input }); return optimistic; }
         try {
-            const query = `mutation CreateTrade($input: TradeInput!) { createTrade(input: $input) { id asset entry exit pnl pnlPercent status direction startDate endDate pips review duration noteCount } }`;
-            const data = await graphqlFetch(query, { input: normalizeTradeForApi(trade) });
-            const createdTrade = data.createTrade;
-            // Replace local trade with database trade
-            persistTrades(sortTrades(tradesRef.current.map((existing) => existing.id === tempTrade.id ? createdTrade : existing)));
-        } catch (error) {
-            // Remove the local trade on error to prevent duplicates
-            persistTrades(tradesRef.current.filter((t) => t.id !== tempTrade.id));
-            handleOfflineCreate(tempTrade);
-            setServerNotice('New trade queued due to network or GraphQL failure');
+            const data = await graphql(`mutation($i: TradeInput!){ createTrade(input:$i){ ${TRADE_FIELDS} } }`, { i: input });
+            commitTrades((prev) => prev.map((t) => (t.id === id ? data.createTrade : t)));
+            return data.createTrade;
+        } catch (err) {
+            if (err instanceof NetworkError) { enqueue({ type: "create", id, input }); return optimistic; }
+            commitTrades((prev) => prev.filter((t) => t.id !== id));
+            throw err;
         }
-    };
+    }, [canSync, graphql, commitTrades, enqueue]);
 
-    const editTrade = async (updatedTrade) => {
-        const currentTrades = tradesRef.current;
-        persistTrades(currentTrades.map((trade) => trade.id === updatedTrade.id ? { ...trade, ...updatedTrade } : trade));
-
-        if (!isOnline) {
-            handleOfflineEdit(updatedTrade);
-            return;
-        }
-
+    const editTrade = useCallback(async (trade) => {
+        const previous = tradesRef.current.find((t) => String(t.id) === String(trade.id));
+        commitTrades((prev) => prev.map((t) => (String(t.id) === String(trade.id) ? { ...t, ...localTradeFrom(trade, t.id) } : t)));
+        const input = toInput(trade);
+        if (!canSync || isLocalId(trade.id)) { enqueue({ type: "update", id: trade.id, input }); return; }
         try {
-            const query = `mutation UpdateTrade($id: ID!, $input: TradeInput!) { updateTrade(id: $id, input: $input) { id asset entry exit pnl pnlPercent status direction startDate endDate pips review duration noteCount } }`;
-            const data = await graphqlFetch(query, { id: updatedTrade.id, input: normalizeTradeForApi(updatedTrade) });
-            const latestTrade = data.updateTrade;
-            persistTrades(tradesRef.current.map((trade) => trade.id === latestTrade.id ? latestTrade : trade));
-        } catch {
-            handleOfflineEdit(updatedTrade);
+            const data = await graphql(`mutation($id: ID!, $i: TradeInput!){ updateTrade(id:$id, input:$i){ ${TRADE_FIELDS} } }`, { id: trade.id, i: input });
+            commitTrades((prev) => prev.map((t) => (String(t.id) === String(trade.id) ? data.updateTrade : t)));
+        } catch (err) {
+            if (err instanceof NetworkError) { enqueue({ type: "update", id: trade.id, input }); return; }
+            if (previous) commitTrades((prev) => prev.map((t) => (String(t.id) === String(trade.id) ? previous : t)));
+            throw err;
         }
-    };
+    }, [canSync, graphql, commitTrades, enqueue]);
 
-    const deleteTrade = async (id) => {
-        const currentTrades = tradesRef.current;
-        persistTrades(currentTrades.filter((trade) => trade.id !== id));
-
-        if (!isOnline) {
-            handleOfflineDelete(id);
-            return;
-        }
-
+    const deleteTrade = useCallback(async (id) => {
+        const previous = tradesRef.current;
+        commitTrades((prev) => prev.filter((t) => String(t.id) !== String(id)));
+        if (!canSync || isLocalId(id)) { enqueue({ type: "delete", id }); return; }
         try {
-            const query = `mutation DeleteTrade($id: ID!) { deleteTrade(id: $id) }`;
-            await graphqlFetch(query, { id });
-        } catch {
-            handleOfflineDelete(id);
+            await graphql(`mutation($id: ID!){ deleteTrade(id:$id) }`, { id });
+        } catch (err) {
+            if (err instanceof NetworkError) { enqueue({ type: "delete", id }); return; }
+            commitTrades(previous);
+            throw err;
         }
-    };
+    }, [canSync, graphql, commitTrades, enqueue]);
 
-    const getTrade = (id) => {
-        return trades.find((trade) => trade?.id?.toString() === id?.toString()) || null;
-    };
+    const getTrade = useCallback((id) => trades.find((t) => String(t.id) === String(id)) || null, [trades]);
 
-    return (
-        <TradeContext.Provider
-            value={{
-                trades,
-                stats,
-                pagination,
-                isLoadingPage,
-                hasMore,
-                loadTradePage,
-                loadNextPage,
-                prefetchTradePage,
-                fetchTradeById,
-                addTrade,
-                editTrade,
-                deleteTrade,
-                createNote,
-                updateNote,
-                deleteNote,
-                startGenerator,
-                stopGenerator,
-                generatorRunning,
-                getTrade,
-                profile,
-                saveProfile,
-                currentUser,
-                login,
-                logout,
-                loadAuditOverview,
-                chatMessages,
-                chatInput,
-                setChatInput,
-                sendChatMessage,
-                isOnline,
-                syncStatus,
-                serverNotice,
-                queuedOperations: queue.length,
-                refreshTrades: refreshServerData
-            }}
-        >
-            {children}
-        </TradeContext.Provider>
+    // Full trade including images + notes
+    const fetchTradeById = useCallback(async (id) => {
+        if (!canSync || isLocalId(id)) return getTrade(id);
+        const data = await graphql(
+            `query($id: ID!){ trade(id:$id){ ${TRADE_FIELDS} images { id url timeframe } notes { id tradeId content createdAt updatedAt } } }`,
+            { id }
+        );
+        if (data.trade) {
+            const { images, notes, ...rest } = data.trade;
+            commitTrades((prev) => prev.map((t) => (String(t.id) === String(id) ? { ...t, ...rest } : t)));
+            return { ...rest, images, notes };
+        }
+        return null;
+    }, [canSync, graphql, getTrade, commitTrades]);
+
+    const bumpNoteCount = useCallback((tradeId, delta) => {
+        commitTrades((prev) => prev.map((t) => (String(t.id) === String(tradeId) ? { ...t, noteCount: Math.max(0, (t.noteCount || 0) + delta) } : t)));
+    }, [commitTrades]);
+
+    const createNote = useCallback(async (tradeId, content) => {
+        const data = await graphql(`mutation($t: ID!, $c: String!){ createNote(tradeId:$t, content:$c){ id tradeId content createdAt updatedAt } }`, { t: tradeId, c: content });
+        bumpNoteCount(tradeId, 1);
+        return data.createNote;
+    }, [graphql, bumpNoteCount]);
+
+    const updateNote = useCallback(async (id, content) => {
+        const data = await graphql(`mutation($id: ID!, $c: String!){ updateNote(id:$id, content:$c){ id tradeId content createdAt updatedAt } }`, { id, c: content });
+        return data.updateNote;
+    }, [graphql]);
+
+    const deleteNote = useCallback(async (id, tradeId) => {
+        await graphql(`mutation($id: ID!){ deleteNote(id:$id) }`, { id });
+        bumpNoteCount(tradeId, -1);
+    }, [graphql, bumpNoteCount]);
+
+    // ---------- Profile ----------
+    const profile = useMemo(
+        () => (currentUser ? { ...defaultProfile, ...(currentUser.profile || {}) } : guestProfile),
+        [currentUser, guestProfile]
     );
+
+    const saveProfile = useCallback(async (patch) => {
+        if (!isAuthenticated) {
+            const next = { ...guestProfile, ...patch };
+            setGuestProfile(next);
+            save(storageKey("profile", null), next);
+            return next;
+        }
+        const before = currentUser?.profile || {};
+        updateUser((u) => ({ ...u, profile: { ...(u.profile || {}), ...patch } }));
+        try {
+            const data = await graphql(`mutation($i: ProfileInput!){ updateProfile(input:$i){ ${PROFILE_FIELDS} } }`, { i: patch });
+            updateUser((u) => ({ ...u, profile: { ...(u.profile || {}), ...data.updateProfile } }));
+            return data.updateProfile;
+        } catch (err) {
+            updateUser((u) => ({ ...u, profile: before }));
+            throw err;
+        }
+    }, [isAuthenticated, guestProfile, currentUser, updateUser, graphql]);
+
+    // ---------- Import & demo data ----------
+    const importTrades = useCallback(async (inputs) => {
+        const data = await graphql(
+            `mutation($i: [TradeInput!]!){ importTrades(input:$i){ imported rejected errors { row message } } }`,
+            { i: inputs }
+        );
+        await refreshTrades();
+        return data.importTrades;
+    }, [graphql, refreshTrades]);
+
+    const loadDemoTrades = useCallback(async () => {
+        const data = await graphql(`mutation{ loadDemoTrades }`);
+        await refreshTrades();
+        return data.loadDemoTrades;
+    }, [graphql, refreshTrades]);
+
+    // ---------- Playbook ----------
+    const savePlaybookSetup = useCallback(async (setup) => {
+        const data = await graphql(`mutation($i: PlaybookInput!){ savePlaybookSetup(input:$i){ ${PLAYBOOK_FIELDS} } }`, {
+            i: { id: setup.id || null, name: setup.name, description: setup.description || "", rules: setup.rules || [] },
+        });
+        const saved = data.savePlaybookSetup;
+        const previous = playbook.find((p) => String(p.id) === String(saved.id));
+        const next = [...playbook.filter((p) => String(p.id) !== String(saved.id)), saved].sort((a, b) => a.name.localeCompare(b.name));
+        setPlaybook(next);
+        save(storageKey("playbook", userId), next);
+        // A rename re-tags trades on the server; mirror it locally
+        if (previous && previous.name !== saved.name) {
+            commitTrades((prev) => prev.map((t) => (t.setup === previous.name ? { ...t, setup: saved.name } : t)));
+        }
+        return saved;
+    }, [graphql, playbook, userId, commitTrades]);
+
+    const deletePlaybookSetup = useCallback(async (id) => {
+        await graphql(`mutation($id: ID!){ deletePlaybookSetup(id:$id) }`, { id });
+        const next = playbook.filter((p) => String(p.id) !== String(id));
+        setPlaybook(next);
+        save(storageKey("playbook", userId), next);
+    }, [graphql, playbook, userId]);
+
+    // ---------- Daily journal ----------
+    const saveJournalEntry = useCallback(async (entry) => {
+        const data = await graphql(`mutation($i: JournalInput!){ saveJournalEntry(input:$i){ ${JOURNAL_FIELDS} } }`, {
+            i: { date: entry.date, premarket: entry.premarket || "", review: entry.review || "", mood: entry.mood || null },
+        });
+        const saved = data.saveJournalEntry;
+        const next = [saved, ...journal.filter((j) => j.date !== saved.date)].sort((a, b) => b.date.localeCompare(a.date));
+        setJournal(next);
+        save(storageKey("journal", userId), next);
+        return saved;
+    }, [graphql, journal, userId]);
+
+    const deleteJournalEntry = useCallback(async (date) => {
+        await graphql(`mutation($d: String!){ deleteJournalEntry(date:$d) }`, { d: date });
+        const next = journal.filter((j) => j.date !== date);
+        setJournal(next);
+        save(storageKey("journal", userId), next);
+    }, [graphql, journal, userId]);
+
+    // ---------- Admin ----------
+    const loadAuditOverview = useCallback(async (limit = 200) => {
+        try {
+            const response = await authFetch(`${API_BASE_URL}/api/trades/audit/overview?limit=${limit}`, {
+                headers: { "Content-Type": "application/json" },
+            });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.error || "Failed to fetch audit overview");
+            return payload;
+        } catch (error) {
+            setServerNotice("Unable to load audit logs: " + error.message);
+            return { logs: [], observations: [] };
+        }
+    }, [authFetch]);
+
+    const value = {
+        trades,
+        isLoading,
+        isOnline,
+        syncStatus,
+        serverNotice,
+        queuedOperations: queue.length,
+        profile,
+        saveProfile,
+        refreshTrades,
+        addTrade,
+        editTrade,
+        deleteTrade,
+        getTrade,
+        fetchTradeById,
+        createNote,
+        updateNote,
+        deleteNote,
+        loadAuditOverview,
+        playbook,
+        savePlaybookSetup,
+        deletePlaybookSetup,
+        journal,
+        saveJournalEntry,
+        deleteJournalEntry,
+        importTrades,
+        loadDemoTrades,
+        currentUser,
+    };
+
+    return <TradeContext.Provider value={value}>{children}</TradeContext.Provider>;
 }
 
 export const useTrades = () => useContext(TradeContext);
